@@ -1239,6 +1239,73 @@ def test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140() ->
     print("[PASS] Issue #140: squelched RX below floor never trips BUSY; crest, release, weak-carrier & unset-floor clean")
 
 
+def test_abort_and_cancel_emit_dgram_ack_false_pr176() -> None:
+    """Grok PR #176 P2-4: Python abort(), cancel_pending_dgrams(), cancel_pending_tx(), and
+    clear_tx_queue() must emit terminal on_dgram_ack(ok=False) + terminal tx_history row."""
+    from open_hf_l2.callsign import CallsignAddress
+    from open_hf_l2.frames import FLAG_ACK_REQ, FrameType, L2Frame
+    from open_hf_l2.link_engine import _PendingAckDgram
+
+    hub = SimHFChannelHub()
+    eng = OpenHFLinkEngine("NT7S", SimRigBackend(hub, "NT7S"), cw_id_enabled=False)
+    acks: list[dict] = []
+    eng.on_dgram_ack = lambda ev: acks.append(ev)
+
+    def arm(seq: int) -> None:
+        fr = L2Frame(
+            ftype=FrameType.DGRAM,
+            src=CallsignAddress.parse("NT7S"),
+            dst=CallsignAddress.parse("W7HUNT"),
+            seq=seq,
+            stream_id=10,
+            session_id=0,
+            flags=FLAG_ACK_REQ,
+            payload=b"EXCH",
+        )
+        now = time.monotonic()
+        with eng._lock:
+            eng._pending_ack_dgrams[seq] = _PendingAckDgram(
+                frame=fr,
+                gear_id="N1",
+                carrier_hz=1150.0,
+                retries_left=2,
+                attempts=1,
+                retry_timeout_sec=9.5,
+                deadline=now + 9.5,
+                created_at=now,
+            )
+
+    # 1. abort()
+    arm(801)
+    eng.abort()
+    assert not eng._pending_ack_dgrams
+    assert len(acks) == 1 and acks[0]["ack_seq"] == 801 and acks[0]["ok"] is False
+    hist_801 = [h for h in eng.tx_queue_status()["tx_history"] if h["seq"] == 801]
+    assert hist_801 and hist_801[-1]["state"] == "aborted"
+
+    # 2. cancel_pending_dgrams()
+    arm(802)
+    assert eng.cancel_pending_dgrams() == 1
+    assert len(acks) == 2 and acks[1]["ack_seq"] == 802 and acks[1]["ok"] is False
+    hist_802 = [h for h in eng.tx_queue_status()["tx_history"] if h["seq"] == 802]
+    assert hist_802 and hist_802[-1]["state"] == "canceled"
+
+    # 3. cancel_pending_tx(seq=803, kind="DGRAM")
+    arm(803)
+    assert eng.cancel_pending_tx(seq=803, kind="DGRAM") == 1
+    assert len(acks) == 3 and acks[2]["ack_seq"] == 803 and acks[2]["ok"] is False
+    hist_803 = [h for h in eng.tx_queue_status()["tx_history"] if h["seq"] == 803]
+    assert hist_803 and hist_803[-1]["state"] == "canceled"
+
+    # 4. clear_tx_queue()
+    arm(804)
+    eng.clear_tx_queue("qsy")
+    assert len(acks) == 4 and acks[3]["ack_seq"] == 804 and acks[3]["ok"] is False
+    hist_804 = [h for h in eng.tx_queue_status()["tx_history"] if h["seq"] == 804]
+    assert hist_804 and hist_804[-1]["state"] == "canceled"
+    print("[PASS] PR #176 P2-4: Python abort/cancel_pending_dgrams/cancel_pending_tx/clear_tx_queue emit ok=False + history")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -1261,4 +1328,5 @@ if __name__ == "__main__":
     test_upstream_rail_clipping_detector_pr92()
     test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92()
     test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140()
+    test_abort_and_cancel_emit_dgram_ack_false_pr176()
     print("[PASS] All M3 review hardening tests passed!")

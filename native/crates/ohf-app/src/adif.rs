@@ -3,8 +3,32 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Process-wide lock serializing all ADIF append & atomic Undo rewrite operations.
+static ADIF_IO_LOCK: Mutex<()> = Mutex::new(());
+static ADIF_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Compute effective RF frequency in Hz (`dial + carrier`) only when `dial` or `manual` is a
+/// valid RF frequency (`>= 100 kHz`), preventing bogus `0.001150 MHz` ADIF records when unset.
+pub fn effective_rf_freq_hz(
+    dial_hz: Option<f64>,
+    manual_hz: f64,
+    carrier_hz: f32,
+) -> Option<f64> {
+    let base = dial_hz
+        .filter(|d| d.is_finite() && *d >= 100_000.0)
+        .or_else(|| (manual_hz.is_finite() && manual_hz >= 100_000.0).then_some(manual_hz))?;
+    let c = if carrier_hz.is_finite() && (0.0..=5_000.0).contains(&carrier_hz) {
+        f64::from(carrier_hz)
+    } else {
+        0.0
+    };
+    Some(base + c)
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QsoLogEntry {
@@ -16,6 +40,39 @@ pub struct QsoLogEntry {
     pub rst_rcvd: String,
     pub gridsquare: String,
     pub comment: String,
+    #[serde(default)]
+    pub my_call: String,
+    #[serde(default)]
+    pub my_grid: String,
+    #[serde(default)]
+    pub my_sig: String,
+    #[serde(default)]
+    pub my_sig_info: String,
+    #[serde(default)]
+    pub sig: String,
+    #[serde(default)]
+    pub sig_info: String,
+}
+
+impl Default for QsoLogEntry {
+    fn default() -> Self {
+        Self {
+            call: String::new(),
+            utc: Utc::now(),
+            freq_hz: None,
+            submode: "OHF500".to_owned(),
+            rst_sent: String::new(),
+            rst_rcvd: String::new(),
+            gridsquare: String::new(),
+            comment: String::new(),
+            my_call: String::new(),
+            my_grid: String::new(),
+            my_sig: String::new(),
+            my_sig_info: String::new(),
+            sig: String::new(),
+            sig_info: String::new(),
+        }
+    }
 }
 
 fn adif_field(name: &str, val: &str) -> String {
@@ -23,7 +80,7 @@ fn adif_field(name: &str, val: &str) -> String {
     if v.is_empty() {
         String::new()
     } else {
-        format!("<{name}:{}>{v} ", v.len())
+        format!("<{name}:{}>{v} ", v.chars().count())
     }
 }
 
@@ -171,7 +228,17 @@ impl QsoLogEntry {
         s.push_str(&adif_field("SUBMODE", &self.submode));
         s.push_str(&adif_field("RST_SENT", &self.rst_sent));
         s.push_str(&adif_field("RST_RCVD", &self.rst_rcvd));
+        if !self.my_call.trim().is_empty() {
+            let mc = self.my_call.trim().to_ascii_uppercase();
+            s.push_str(&adif_field("STATION_CALLSIGN", &mc));
+            s.push_str(&adif_field("OPERATOR", &mc));
+        }
+        s.push_str(&adif_field("MY_GRIDSQUARE", &self.my_grid));
         s.push_str(&adif_field("GRIDSQUARE", &self.gridsquare));
+        s.push_str(&adif_field("MY_SIG", &self.my_sig.to_ascii_uppercase()));
+        s.push_str(&adif_field("MY_SIG_INFO", &self.my_sig_info.to_ascii_uppercase()));
+        s.push_str(&adif_field("SIG", &self.sig.to_ascii_uppercase()));
+        s.push_str(&adif_field("SIG_INFO", &self.sig_info.to_ascii_uppercase()));
         s.push_str(&adif_field("COMMENT", &self.comment));
         s.push_str("<EOR>\n");
         s
@@ -179,6 +246,7 @@ impl QsoLogEntry {
 }
 
 pub fn append_adif(path: &Path, entry: &QsoLogEntry) -> Result<(), std::io::Error> {
+    let _guard = ADIF_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
@@ -192,6 +260,40 @@ pub fn append_adif(path: &Path, entry: &QsoLogEntry) -> Result<(), std::io::Erro
     }
     f.write_all(entry.format_adif_record().as_bytes())?;
     Ok(())
+}
+
+/// Remove the last exact occurrence of `entry`'s formatted ADIF line from `path` (used by Undo).
+/// Serialized with [`append_adif`] via `ADIF_IO_LOCK` and writes via a unique temp file + rename
+/// (with a direct-write fallback if rename hits a transient Windows sharing lock).
+pub fn remove_adif_record(path: &Path, entry: &QsoLogEntry) -> Result<bool, std::io::Error> {
+    let _guard = ADIF_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if !path.exists() {
+        return Ok(false);
+    }
+    let content = fs::read_to_string(path)?;
+    let target = entry.format_adif_record();
+    let Some(idx) = content.rfind(&target) else {
+        return Ok(false);
+    };
+    let mut updated = String::with_capacity(content.len().saturating_sub(target.len()));
+    updated.push_str(&content[..idx]);
+    updated.push_str(&content[idx + target.len()..]);
+    let seq = ADIF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        "{}.{}.{}.tmp",
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ohf_qso_log.adi"),
+        std::process::id(),
+        seq
+    );
+    let tmp = path.with_file_name(tmp_name);
+    fs::write(&tmp, updated.as_bytes())?;
+    if let Err(rename_err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        fs::write(path, updated.as_bytes()).map_err(|_| rename_err)?;
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -214,5 +316,68 @@ mod tests {
 
         assert_eq!(parse_qsy_input_hz("30m"), Some(10_145_000.0));
         assert_eq!(parse_qsy_input_hz("30m n"), Some(10_145_000.0));
+    }
+
+    #[test]
+    fn adif_pota_sig_fields_and_atomic_remove_undo_preserve_earlier_records() {
+        let path = std::env::temp_dir().join(format!(
+            "ohf_adif_undo_{}.adi",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let e1 = QsoLogEntry {
+            call: "K7KEEP".into(),
+            utc: chrono::DateTime::parse_from_rfc3339("2026-12-29T16:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            freq_hz: Some(14_146_150.0),
+            submode: "OHF500".into(),
+            rst_sent: "+04".into(),
+            rst_rcvd: "+02".into(),
+            gridsquare: "CN85".into(),
+            comment: "First QSO".into(),
+            my_call: "NT7S".into(),
+            my_grid: "CN85".into(),
+            my_sig: "POTA".into(),
+            my_sig_info: "US-1234".into(),
+            sig: String::new(),
+            sig_info: String::new(),
+        };
+        let e2 = QsoLogEntry {
+            call: "W7UNDO".into(),
+            utc: chrono::DateTime::parse_from_rfc3339("2026-12-29T16:01:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            freq_hz: Some(14_146_700.0),
+            submode: "OHF500".into(),
+            rst_sent: "+08".into(),
+            rst_rcvd: "+06".into(),
+            gridsquare: "DN06".into(),
+            comment: "P2P".into(),
+            my_call: "NT7S".into(),
+            my_grid: "CN85".into(),
+            my_sig: "POTA".into(),
+            my_sig_info: "US-1234".into(),
+            sig: "POTA".into(),
+            sig_info: "US-5678".into(),
+        };
+        append_adif(&path, &e1).unwrap();
+        append_adif(&path, &e2).unwrap();
+        let before = fs::read_to_string(&path).unwrap();
+        assert!(before.contains("<STATION_CALLSIGN:4>NT7S"));
+        assert!(before.contains("<MY_GRIDSQUARE:4>CN85"));
+        assert!(before.contains("<MY_SIG:4>POTA"));
+        assert!(before.contains("<MY_SIG_INFO:7>US-1234"));
+        assert!(before.contains("<SIG:4>POTA"));
+        assert!(before.contains("<SIG_INFO:7>US-5678"));
+
+        assert!(remove_adif_record(&path, &e2).unwrap());
+        let after = fs::read_to_string(&path).unwrap();
+        assert!(after.contains("<CALL:6>K7KEEP"), "earlier record must remain intact");
+        assert!(!after.contains("<CALL:6>W7UNDO"), "undone record must be removed");
+        assert!(!remove_adif_record(&path, &e2).unwrap());
+        let _ = fs::remove_file(&path);
     }
 }

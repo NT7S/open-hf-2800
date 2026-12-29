@@ -2290,4 +2290,23 @@ mod tests {
             "OHFD120 must include exact max_off +67.5 Hz when lower offsets overlap QRM (got {off120})"
         );
     }
+
+    #[test]
+    fn pota_self_spot_schema5_and_schema0_payloads_parse_cleanly() {
+        let p_us = json!({"kind": "self_spot", "freq_hz": 14_146_200u64, "mode": "OHF500", "activity": "US-1234"});
+        assert!(ohfd_payload_from_json(5, &p_us).is_ok());
+
+        let p_ca = json!({"kind": "self_spot", "freq_hz": 14_146_200u64, "mode": "OHF500", "activity": "CA-0123"});
+        assert!(ohfd_payload_from_json(5, &p_ca).is_ok());
+
+        let p_slot = json!({"kind": "self_spot", "freq_hz": 7_089_200u64, "mode": "OHF500", "activity": "OHF500-S2"});
+        assert!(ohfd_payload_from_json(5, &p_slot).is_ok());
+
+        let p_bcn = json!({"kind": "beacon", "caps": 2u8, "tag": "US123"});
+        assert!(ohfd_payload_from_json(0, &p_bcn).is_ok());
+
+        // Regression proof for P1 #1: JSON float freq_hz must be rejected by ohfd_payload_from_json.
+        let p_float = json!({"kind": "self_spot", "freq_hz": 14_146_200.0, "mode": "OHF500", "activity": "US-1234"});
+        assert!(ohfd_payload_from_json(5, &p_float).is_err());
+    }
 }

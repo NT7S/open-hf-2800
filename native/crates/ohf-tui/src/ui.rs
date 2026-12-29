@@ -593,12 +593,177 @@ fn render_chat_and_files(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &A
 }
 
 fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) {
-    let split = Layout::default()
+    let pota_cfg = &st.config.pota_qso;
+    let stats = ohf_app::compute_activation_stats(&st.qso_log, pota_cfg, Utc::now().date_naive());
+    let outer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([
+            Constraint::Length(4),
+            Constraint::Percentage(50),
+            Constraint::Min(7),
+        ])
         .split(area);
 
-    // Top: Heard stations table
+    // Compact 2-line Field / POTA Fast-QSO status strip (never clips X/10 or ACK on 80-col terminals)
+    let mut line1_spans = vec![
+        Span::styled(
+            format!(" {} ", pota_cfg.mode.label().to_uppercase()),
+            Style::default()
+                .fg(Color::Black)
+                .bg(if pota_cfg.mode == ohf_app::FieldQsoMode::Casual {
+                    Color::Gray
+                } else {
+                    Color::LightGreen
+                })
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(format!(
+            " {} Ref:{} Gear:{} ACK:{} Log:{}",
+            pota_cfg.role.label(),
+            if pota_cfg.my_ref.is_empty() {
+                "-"
+            } else {
+                pota_cfg.my_ref.as_str()
+            },
+            pota_cfg.narrow_gear.short_id(),
+            if pota_cfg.effective_quick_ack() { "ON" } else { "OFF" },
+            if pota_cfg.auto_log_on_ack { "ON" } else { "OFF" },
+        )),
+    ];
+    if stats.target_qsos > 0 {
+        let ref_missing = pota_cfg.effective_my_sig_info().is_empty();
+        let prog = if ref_missing {
+            format!(" 0/{}!Ref", stats.target_qsos)
+        } else if stats.activated {
+            format!(" {}/{} OK!", stats.unique_calls_today, stats.target_qsos)
+        } else {
+            format!(" {}/{}", stats.unique_calls_today, stats.target_qsos)
+        };
+        line1_spans.push(Span::styled(
+            prog,
+            Style::default()
+                .fg(if ref_missing {
+                    Color::Yellow
+                } else if stats.activated {
+                    Color::LightGreen
+                } else {
+                    Color::Cyan
+                })
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let line2 = if let Some(aq) = &st.pota_qso.active {
+        let ack_color = match &aq.phase {
+            ohf_app::FastQsoAckPhase::Acked { .. } => Color::LightGreen,
+            ohf_app::FastQsoAckPhase::NoAck { .. } | ohf_app::FastQsoAckPhase::Failed { .. } => {
+                Color::LightRed
+            }
+            _ => Color::Yellow,
+        };
+        Line::from(vec![
+            Span::raw("Active: "),
+            Span::styled(
+                format!(
+                    "{} {} ({}) {}",
+                    aq.peer_call,
+                    aq.stage,
+                    aq.gear,
+                    aq.phase.short_label()
+                ),
+                Style::default().fg(ack_color).add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            "Keys: w=Work r=RR73 t=TU+Next g=Gear u=Undo p=Spot(2x)",
+            Style::default().fg(Color::DarkGray),
+        ))
+    };
+    let strip = Paragraph::new(vec![Line::from(line1_spans), line2]).block(
+        Block::default()
+            .title(" Field / POTA Fast-QSO ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(Color::Green)),
+    );
+    frame.render_widget(strip, outer[0]);
+
+    // Middle: Heard Stations + 4-Slot Pileup Queue (side-by-side >= 90 cols, stacked below when non-empty)
+    let show_pileup_wide =
+        (!st.pota_qso.pileup.is_empty() || pota_cfg.mode != ohf_app::FieldQsoMode::Casual)
+            && area.width >= 90;
+    let show_pileup_stacked = !st.pota_qso.pileup.is_empty() && area.width < 90;
+    let (pileup_rect, heard_rect) = if show_pileup_wide {
+        let mid = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(outer[1]);
+        (Some(mid[0]), mid[1])
+    } else if show_pileup_stacked {
+        let mid = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(outer[1]);
+        (Some(mid[0]), mid[1])
+    } else {
+        (None, outer[1])
+    };
+
+    if let Some(p_rect) = pileup_rect {
+        let p_rows: Vec<Row> = st
+            .pota_qso
+            .pileup
+            .iter()
+            .map(|p| {
+                let slot_s = ohf_app::narrow_slot_index(p.carrier_hz)
+                    .map(|n| format!("S{n}"))
+                    .unwrap_or_else(|| format!("{:.0}", p.carrier_hz));
+                let call_s = if p.is_dupe {
+                    format!("{} [DUPE]", p.call)
+                } else {
+                    p.call.clone()
+                };
+                Row::new(vec![
+                    Cell::from(call_s),
+                    Cell::from(slot_s),
+                    Cell::from(format!("{:+.0}", p.snr_db)),
+                    Cell::from(if p.sig_info.is_empty() {
+                        p.grid.clone()
+                    } else {
+                        p.sig_info.clone()
+                    }),
+                ])
+                .style(if p.is_dupe {
+                    Style::default().fg(Color::DarkGray)
+                } else {
+                    Style::default().fg(Color::LightGreen)
+                })
+            })
+            .collect();
+        let p_hdr = Row::new(["Call", "Slot", "SNR", "Ref/Grid"]).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
+        let p_tbl = Table::new(
+            p_rows,
+            [
+                Constraint::Length(14),
+                Constraint::Length(5),
+                Constraint::Length(5),
+                Constraint::Min(8),
+            ],
+        )
+        .header(p_hdr)
+        .block(
+            Block::default()
+                .title(format!(" Narrow Pileup ({}) ", st.pota_qso.pileup.len()))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::LightGreen)),
+        );
+        frame.render_widget(p_tbl, p_rect);
+    }
+
+    // Heard stations table
     let now = Utc::now();
     let rows: Vec<Row> = st
         .heard
@@ -664,13 +829,13 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::Cyan)),
     );
-    frame.render_widget(table, split[0]);
+    frame.render_widget(table, heard_rect);
 
     // Bottom: 4-slot QSO feed + Channel Health / Coaching card
     let bottom = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(62), Constraint::Percentage(38)])
-        .split(split[1]);
+        .split(outer[2]);
 
     let feed_items: Vec<ListItem> = if st.qso_feed.is_empty() {
         vec![ListItem::new(Span::styled(
@@ -1376,6 +1541,9 @@ fn render_help_and_parity(frame: &mut Frame<'_>, area: Rect) {
         Line::from("  /connect <CALL> [GEAR] [HZ]   /disconnect"),
         Line::from("  /file <PATH>                  /fileabort [tx|rx]   /abort"),
         Line::from("  /cq [MSG]   /cqmsg [TEXT]     /autocq start|stop"),
+        Line::from("  /pota|/sota|/contest [REF|off|status]  /role activator|hunter"),
+        Line::from("  /work <CALL> [exch]  /rr73 [CALL]  /tunext  /spot confirm"),
+        Line::from("  /qgear <auto|g0|n0|n1|n1h|n2>  /qack on|off [0..3]  /autolog on|off|undo"),
         Line::from("  /join <#GRP>  /leave <#GRP>   /groups  /say <#GRP> <msg>"),
         Line::from("  /relay [on|off|last [#GRP]]   /bulletin <list|send|file|req|fill>"),
         Line::from("  /qsy <14.145|40m|+5|-3>       /narrow on|off   /beacon   /id"),
@@ -3073,5 +3241,66 @@ mod tests {
                 "{w}x{h}: Deep-SNR tab must render sent row state and source; got:\n{out}"
             );
         }
+    }
+
+    #[test]
+    fn tui_rapid_qso_pota_strip_renders_ref_ack_and_activation_at_80x24() {
+        // Grok PR #176 P3-3: Verify POTA mode Ref, Quick-ACK phase, and activation counter
+        // all remain visibly rendered on an 80x24 terminal without clipping.
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::RapidQso;
+        app.show_rf_deck = false;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.pota_qso = ohf_app::PotaQsoConfig {
+                mode: ohf_app::FieldQsoMode::Pota,
+                role: ohf_app::FieldQsoRole::Activator,
+                my_ref: "US-1234".into(),
+                ..Default::default()
+            };
+            for i in 1..=3 {
+                st.qso_log.push(ohf_app::QsoLogEntry {
+                    call: format!("W7TST{i}"),
+                    utc: chrono::Utc::now(),
+                    freq_hz: Some(14_146_150.0),
+                    submode: "OHF500".into(),
+                    my_sig: "POTA".into(),
+                    my_sig_info: "US-1234".into(),
+                    ..Default::default()
+                });
+            }
+            st.pota_qso.active = Some(ohf_app::ActiveFastQso {
+                submit_id: 1,
+                peer_call: "K7HUNT".into(),
+                carrier_hz: 1150.0,
+                gear: "N1".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(42),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                    seq: 42,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+06".into(),
+                rst_rcvd: String::new(),
+                their_grid: "CN85".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-5678".into(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+        let out = render_to_string(&app, 80, 24);
+        assert!(out.contains("POTA"), "80x24 strip must show POTA badge:\n{out}");
+        assert!(out.contains("US-1234"), "80x24 strip must show My Ref US-1234:\n{out}");
+        assert!(out.contains("3/10"), "80x24 strip must show 3/10 activation counter:\n{out}");
+        assert!(
+            out.contains("K7HUNT") && out.contains("Waiting ACK"),
+            "80x24 strip must show active peer and Waiting ACK status:\n{out}"
+        );
     }
 }

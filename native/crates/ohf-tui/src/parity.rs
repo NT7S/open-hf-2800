@@ -124,6 +124,9 @@ impl FrontendParity for TuiParity {
             UiFeature::OhfdTxHistory => FeatureSupport::Supported(
                 "Tab 7 (OHFD) Transmissions Sent table beside Heard / Decodes (side-by-side >= 76 cols, stacked on narrower terminals)",
             ),
+            UiFeature::PotaFastQso => FeatureSupport::Supported(
+                "Tab 2 (Rapid QSO) Field/POTA status strip, 4-slot pileup queue, hotkeys (w=Work, r=RR73, t=TU+Next, g=Gear, u=Undo, p=Spot), and /pota /sota /role /work /rr73 /tunext /qgear /qack /autolog /spot commands",
+            ),
         }
     }
 }

@@ -234,7 +234,34 @@ mod tests {
 
         let ack_js = r#"{"event":"DGRAM_ACK","src":"NT7S-1","ack_seq":55,"ok":true,"snr_db":18.5,"evm_db":-24.0,"rec_gear":"G4"}"#;
         let ev_a: ServerEvent = serde_json::from_str(ack_js).expect("parse real DGRAM_ACK");
-        assert!(matches!(ev_a, ServerEvent::DgramAck { seq: 55, .. }));
+        assert!(matches!(ev_a, ServerEvent::DgramAck { seq: 55, ok: true, .. }));
+
+        let ack_fail = r#"{"event":"DGRAM_ACK","src":"NT7S-1","ack_seq":56,"ok":false}"#;
+        let ev_af: ServerEvent = serde_json::from_str(ack_fail).expect("parse failed DGRAM_ACK");
+        assert!(matches!(ev_af, ServerEvent::DgramAck { seq: 56, ok: false, .. }));
+
+        // Legacy daemon omitting `ok` must still default to `ok: true`.
+        let ack_legacy = r#"{"event":"DGRAM_ACK","src":"NT7S-1","ack_seq":57,"snr_db":5.0}"#;
+        let ev_al: ServerEvent = serde_json::from_str(ack_legacy).expect("parse legacy DGRAM_ACK");
+        assert!(matches!(ev_al, ServerEvent::DgramAck { seq: 57, ok: true, .. }));
+
+        let dg_json = serde_json::to_value(ControlCmd::DgramTx {
+            dst: "W7AW".into(),
+            data_b64: "oWFi".into(),
+            gear: Some("N0".into()),
+            stream_id: 10,
+            seq: None,
+            rv: 0,
+            ack_req: true,
+            carrier_hz: Some(1150.0),
+            backoff_ms: 0.0,
+            max_retries: Some(2),
+            retry_timeout_sec: Some(12.5),
+        })
+        .expect("serialize DgramTx");
+        assert_eq!(dg_json["max_retries"], 2);
+        assert_eq!(dg_json["retry_timeout_sec"], 12.5);
+        assert_eq!(dg_json["ack_req"], true);
 
         // Python ohf-daemon FILE_RX progress uses `received` / `total`; Rust ohf-modemd uses `bytes_rx` / `size`.
         let py_file_prog = r#"{"event":"FILE_RX","phase":"progress","name":"card.png","received":6144,"total":14848,"pct":41.4,"snr_db":17.5}"#;

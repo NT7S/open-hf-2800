@@ -56,6 +56,8 @@ pub enum UiFeature {
     HudUtcClock,
     /// Deep-SNR (OHFD) Transmissions Sent history list alongside Heard / Decodes.
     OhfdTxHistory,
+    /// Narrow (`OHF500`) POTA / SOTA / Contest 2-turn Fast-QSO flow with Quick ACKs, 4-slot pileup queue & ADIF auto-log.
+    PotaFastQso,
 }
 
 impl UiFeature {
@@ -97,6 +99,7 @@ impl UiFeature {
         Self::OhfdBandHopping,
         Self::HudUtcClock,
         Self::OhfdTxHistory,
+        Self::PotaFastQso,
     ];
 
     /// Short human-readable name for parity tables, help screens, and test failures.
@@ -138,6 +141,7 @@ impl UiFeature {
             Self::OhfdBandHopping => "OHFD Band Hopping (Round-Robin / Coordinated UTC / ML Smart Hop)",
             Self::HudUtcClock => "Top-Bar Live UTC Clock",
             Self::OhfdTxHistory => "Deep-SNR (OHFD) Transmissions Sent History",
+            Self::PotaFastQso => "Narrow POTA / SOTA Fast-QSO (Quick-ACK, 4-Slot Pileup & Auto-ADIF)",
         }
     }
 }
@@ -246,7 +250,8 @@ mod tests {
                 | UiFeature::BandAdvisor
                 | UiFeature::OhfdBandHopping
                 | UiFeature::HudUtcClock
-                | UiFeature::OhfdTxHistory => seen.contains(&f),
+                | UiFeature::OhfdTxHistory
+                | UiFeature::PotaFastQso => seen.contains(&f),
             }
         };
         for &f in UiFeature::ALL {

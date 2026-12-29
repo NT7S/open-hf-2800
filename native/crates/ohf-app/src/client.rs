@@ -300,6 +300,8 @@ mod tests {
                         ack_req: false,
                         carrier_hz: None,
                         backoff_ms: 0.0,
+                        max_retries: None,
+                        retry_timeout_sec: None,
                     };
                     let resp = c.send_cmd(&cmd).unwrap();
                     let got = resp.extra.get("seq").and_then(|v| v.as_u64()).unwrap() as u16;

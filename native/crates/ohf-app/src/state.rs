@@ -945,6 +945,21 @@ impl OhfdRxRecord {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CachedDgramAck {
+    pub epoch: u64,
+    pub seq: u16,
+    pub src: String,
+    pub ok: bool,
+    pub snr_db: Option<f32>,
+    pub evm_db: Option<f32>,
+    pub rec_gear: Option<String>,
+}
+
+/// Bounded ring of recent `DGRAM_ACK` events so an early `DGRAM_ACK` arriving before
+/// `DGRAM_TX`'s TCP reply returns is never dropped.
+pub(crate) type RecentDgramAcks = VecDeque<CachedDgramAck>;
+
 pub struct AppState {
     pub profile_name: Option<String>,
     /// Folder-local portable directory when running in portable mode (Issue #111).
@@ -990,6 +1005,17 @@ pub struct AppState {
     pub(crate) last_auto_cq_tx_at: Option<Instant>,
     pub ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus,
     pub ohfd_hop: crate::ohfd_hop::OhfdHopStatus,
+    pub pota_qso: crate::pota_qso::PotaQsoState,
+    /// Auto-logged ADIF entries queued by `apply_event` so `on_event` flushes them to disk outside the mutex.
+    pub(crate) pending_auto_logs: Vec<QsoLogEntry>,
+    /// Auto-logged ADIF entries currently being flushed to disk outside `AppState` mutex.
+    pub(crate) flushing_auto_logs: Vec<QsoLogEntry>,
+    /// Tombstones recorded by `undo_last_auto_qso` for entries currently in `flushing_auto_logs`
+    /// so an in-flight flush either skips disk write or immediately removes what it just wrote.
+    pub(crate) tombstoned_auto_logs: Vec<QsoLogEntry>,
+    /// Bounded ring of recent `DGRAM_ACK` events so an early `DGRAM_ACK` arriving before
+    /// `DGRAM_TX`'s TCP reply returns is never dropped.
+    pub(crate) recent_dgram_acks: RecentDgramAcks,
     /// Set by `apply_event` when a stop path (e.g. VFO spin / link active) stops `ohfd_hop`
     /// so `AppController` bumps `ohfd_hop_gen` and aborts any active hop TX.
     pub(crate) pending_ohfd_hop_gen_bump: bool,
@@ -1274,6 +1300,11 @@ impl AppState {
             last_auto_cq_tx_at: None,
             ohfd_repeat: crate::ohfd_seq::OhfdRepeatStatus::default(),
             ohfd_hop: crate::ohfd_hop::OhfdHopStatus::default(),
+            pota_qso: crate::pota_qso::PotaQsoState::default(),
+            pending_auto_logs: Vec::new(),
+            flushing_auto_logs: Vec::new(),
+            tombstoned_auto_logs: Vec::new(),
+            recent_dgram_acks: VecDeque::with_capacity(32),
             pending_ohfd_hop_gen_bump: false,
             pending_ohfd_hop_abort: false,
             update_state: UpdateState::Idle,
@@ -1593,6 +1624,19 @@ impl AppState {
         if self.ohfd_hop.active {
             self.ohfd_hop.stop(reason);
             self.pending_ohfd_hop_gen_bump = true;
+        }
+        if let Some(active) = &mut self.pota_qso.active {
+            if matches!(
+                active.phase,
+                crate::pota_qso::FastQsoAckPhase::Submitting
+                    | crate::pota_qso::FastQsoAckPhase::Queued { .. }
+                    | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
+                    | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+            ) {
+                active.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                    reason: reason.to_owned(),
+                };
+            }
         }
         self.active_tnc_ports = None;
         self.recent_daemon_audio_alerts.clear();
@@ -2014,6 +2058,7 @@ impl AppState {
                         m.tx_status = Some(updated);
                     }
                 }
+                self.reconcile_active_fast_qso_from_status(&st, cur_epoch);
                 if let Some(summary) = self.coaching.on_link_status(&st, Instant::now()) {
                     self.push_chat("SYSTEM", summary.one_line_summary(), false, true);
                 }
@@ -2232,15 +2277,79 @@ impl AppState {
                 data_b64,
                 ..
             } => {
-                let text = B64
-                    .decode(data_b64.as_bytes())
-                    .map(|b| String::from_utf8_lossy(&b).into_owned())
-                    .unwrap_or_default();
-                let extracted_grid = if stream_id == StreamId::Qso as u8 || stream_id == StreamId::RawCq as u8 {
-                    extract_maidenhead_grid(&text).unwrap_or_default()
+                let raw_bytes = B64.decode(data_b64.as_bytes()).unwrap_or_default();
+                let is_qso_stream =
+                    stream_id == StreamId::Qso as u8 || stream_id == StreamId::RawCq as u8;
+                let decoded_qso = if is_qso_stream {
+                    Some(crate::pota_qso::decode_qso_payload(&raw_bytes))
                 } else {
-                    String::new()
+                    None
                 };
+                let text = match &decoded_qso {
+                    Some(crate::pota_qso::DecodedQsoPayload::Structured(msg)) => {
+                        msg.format_human(&dst)
+                    }
+                    Some(crate::pota_qso::DecodedQsoPayload::PlainText(s)) => s.clone(),
+                    None => String::from_utf8_lossy(&raw_bytes).into_owned(),
+                };
+                let (extracted_grid, extracted_sig, extracted_sig_info, qso_stage, qso_their_snr, qso_rec_gear, qso_tu_call) =
+                    match &decoded_qso {
+                        Some(crate::pota_qso::DecodedQsoPayload::Structured(msg)) => {
+                            let grid = extract_maidenhead_grid(&msg.exchange)
+                                .or_else(|| extract_maidenhead_grid(&msg.note))
+                                .unwrap_or_default();
+                            let (sig, sig_info) = if !msg.reference.is_empty() {
+                                if let Some(inferred) = crate::pota_qso::infer_sig_from_ref(&msg.reference) {
+                                    (inferred.to_owned(), msg.reference.clone())
+                                } else if !self.config.pota_qso.mode.sig_tag().is_empty() {
+                                    (
+                                        self.config.pota_qso.mode.sig_tag().to_owned(),
+                                        msg.reference.clone(),
+                                    )
+                                } else {
+                                    (String::new(), String::new())
+                                }
+                            } else {
+                                crate::pota_qso::extract_activity_ref(&msg.exchange)
+                                    .or_else(|| crate::pota_qso::extract_activity_ref(&msg.note))
+                                    .unwrap_or_default()
+                            };
+                            (
+                                grid,
+                                sig,
+                                sig_info,
+                                msg.stage.clone(),
+                                msg.snr_db,
+                                msg.rec_gear.clone(),
+                                msg.tu_call.clone(),
+                            )
+                        }
+                        Some(crate::pota_qso::DecodedQsoPayload::PlainText(s)) => {
+                            let grid = extract_maidenhead_grid(s).unwrap_or_default();
+                            let (sig, sig_info) =
+                                crate::pota_qso::extract_activity_ref(s).unwrap_or_default();
+                            let up = s.to_ascii_uppercase();
+                            let stage = if dst.eq_ignore_ascii_case("CQ") || up.starts_with("CQ") {
+                                "CQ".to_owned()
+                            } else if up.contains("RRR") || up.contains("RR73") || up.starts_with("TU ") {
+                                "TU".to_owned()
+                            } else if addressed_to_us {
+                                "EXCH".to_owned()
+                            } else {
+                                "TEXT".to_owned()
+                            };
+                            (grid, sig, sig_info, stage, None, String::new(), String::new())
+                        }
+                        None => (
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            String::new(),
+                            None,
+                            String::new(),
+                            String::new(),
+                        ),
+                    };
                 self.upsert_heard(
                     &src,
                     snr_db.unwrap_or(0.0),
@@ -2291,6 +2400,184 @@ impl AppState {
                     self.auto_cq.stop(reason.clone());
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
+                }
+                if is_qso_stream && !src.trim().is_empty() {
+                    let my_call = self.config.callsign.trim().to_ascii_uppercase();
+                    let not_self = my_call.is_empty()
+                        || !crate::pota_qso::same_base_callsign(&src, &my_call);
+                    let cur_rf_hz = eff_rf_hz.or_else(|| {
+                        crate::adif::effective_rf_freq_hz(
+                            self.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                            self.config.manual_freq_hz,
+                            eff_carrier,
+                        )
+                    });
+                    let cur_band = cur_rf_hz.map(crate::adif::freq_to_band).unwrap_or("");
+                    let cur_my_ref = self.config.pota_qso.effective_my_sig_info();
+                    let today = Utc::now().date_naive();
+                    if not_self {
+                        let enqueue = match self.config.pota_qso.role {
+                            crate::pota_qso::FieldQsoRole::Activator => {
+                                addressed_to_us && !matches!(qso_stage.as_str(), "TU" | "QRL")
+                            }
+                            crate::pota_qso::FieldQsoRole::Hunter => {
+                                addressed_to_us
+                                    || dst.eq_ignore_ascii_case("CQ")
+                                    || qso_stage == "CQ"
+                            }
+                        };
+                        if enqueue {
+                            let is_dupe = crate::pota_qso::is_dupe_qso(
+                                &self.qso_log,
+                                &src,
+                                cur_band,
+                                &cur_my_ref,
+                                today,
+                            );
+                            self.pota_qso.upsert_pileup(crate::pota_qso::PileupEntry {
+                                call: src.to_ascii_uppercase(),
+                                carrier_hz: eff_carrier,
+                                snr_db: snr_db.unwrap_or(0.0),
+                                their_snr_db: qso_their_snr,
+                                grid: extracted_grid.clone(),
+                                sig: extracted_sig.clone(),
+                                sig_info: extracted_sig_info.clone(),
+                                stage: qso_stage.clone(),
+                                rec_gear: qso_rec_gear.clone(),
+                                last_heard: Utc::now(),
+                                addressed_to_us,
+                                is_dupe,
+                                message_preview: text.clone(),
+                            });
+                        }
+
+                        // Hunter Turn-2 completion (or Activator receiving TU/TUNEXT tail-end):
+                        let tunext_thanks_us = !qso_tu_call.is_empty()
+                            && !my_call.is_empty()
+                            && crate::pota_qso::same_base_callsign(&qso_tu_call, &my_call);
+                        if addressed_to_us || tunext_thanks_us {
+                            let already_logged_today = crate::pota_qso::is_dupe_qso(
+                                &self.qso_log,
+                                &src,
+                                cur_band,
+                                &cur_my_ref,
+                                today,
+                            );
+                            let mut log_entry: Option<QsoLogEntry> = None;
+                            if let Some(active) = &mut self.pota_qso.active {
+                                if crate::pota_qso::same_base_callsign(&active.peer_call, &src) {
+                                    if !extracted_grid.is_empty() {
+                                        active.their_grid = extracted_grid.clone();
+                                    }
+                                    if !extracted_sig.is_empty() && !extracted_sig_info.is_empty() {
+                                        active.their_sig = extracted_sig.clone();
+                                        active.their_sig_info = extracted_sig_info.clone();
+                                    }
+                                    if let Some(s_rep) = qso_their_snr {
+                                        active.rst_rcvd = format!("{s_rep:+}");
+                                    }
+                                    if active.rst_sent.is_empty() {
+                                        if let Some(s_meas) = snr_db {
+                                            active.rst_sent = format!("{s_meas:+.0}");
+                                        }
+                                    }
+                                    let is_completion = tunext_thanks_us
+                                        || matches!(
+                                            qso_stage.as_str(),
+                                            "REXCH" | "TU" | "TUNEXT"
+                                        )
+                                        || (self.config.pota_qso.role
+                                            == crate::pota_qso::FieldQsoRole::Hunter
+                                            && qso_stage == "EXCH");
+                                    if is_completion
+                                        && self.config.pota_qso.auto_log_on_ack
+                                        && !active.auto_logged
+                                        && !already_logged_today
+                                    {
+                                        active.auto_logged = true;
+                                        let submode = if active.gear.starts_with('N')
+                                            || active.gear.eq_ignore_ascii_case("G0")
+                                            || gear.starts_with('N')
+                                            || gear.eq_ignore_ascii_case("G0")
+                                        {
+                                            "OHF500".to_owned()
+                                        } else {
+                                            "OHF2800".to_owned()
+                                        };
+                                        let comment = if !active.their_sig_info.is_empty() {
+                                            format!(
+                                                "{} {} (Fast-QSO)",
+                                                if active.their_sig.is_empty() {
+                                                    "REF"
+                                                } else {
+                                                    active.their_sig.as_str()
+                                                },
+                                                active.their_sig_info
+                                            )
+                                        } else {
+                                            "Fast-QSO".to_owned()
+                                        };
+                                        log_entry = Some(QsoLogEntry {
+                                            call: active.peer_call.clone(),
+                                            utc: Utc::now(),
+                                            freq_hz: cur_rf_hz,
+                                            submode,
+                                            rst_sent: if active.rst_sent.is_empty() {
+                                                snr_db
+                                                    .map(|v| format!("{v:+.0}"))
+                                                    .unwrap_or_else(|| "+00".into())
+                                            } else {
+                                                active.rst_sent.clone()
+                                            },
+                                            rst_rcvd: if active.rst_rcvd.is_empty() {
+                                                "+00".into()
+                                            } else {
+                                                active.rst_rcvd.clone()
+                                            },
+                                            gridsquare: active.their_grid.clone(),
+                                            comment,
+                                            my_call: my_call.clone(),
+                                            my_grid: self.config.grid.trim().to_owned(),
+                                            my_sig: self.config.pota_qso.effective_my_sig(),
+                                            my_sig_info: cur_my_ref.clone(),
+                                            sig: if active.their_sig_info.is_empty() {
+                                                String::new()
+                                            } else {
+                                                active.their_sig.clone()
+                                            },
+                                            sig_info: if active.their_sig.is_empty() {
+                                                String::new()
+                                            } else {
+                                                active.their_sig_info.clone()
+                                            },
+                                        });
+                                    }
+                                }
+                            }
+                            if let Some(entry) = log_entry {
+                                let logged_call = entry.call.clone();
+                                self.qso_log.push(entry.clone());
+                                self.pota_qso.last_auto_logged = Some(entry.clone());
+                                self.pending_auto_logs.push(entry);
+                                self.pota_qso.remove_from_pileup(&logged_call);
+                                self.pota_qso
+                                    .refresh_dupes(&self.qso_log, cur_band, &cur_my_ref, today);
+                                let stats = crate::pota_qso::compute_activation_stats(
+                                    &self.qso_log,
+                                    &self.config.pota_qso,
+                                    today,
+                                );
+                                let prog = if stats.target_qsos > 0 {
+                                    format!(" ({}/{})", stats.unique_calls_today, stats.target_qsos)
+                                } else {
+                                    String::new()
+                                };
+                                self.set_last_notice(format!(
+                                    "Auto-logged QSO with {logged_call}{prog} — click Undo to remove."
+                                ));
+                            }
+                        }
+                    }
                 }
                 if !shared_channel_only && !talkgroup_chat {
                     if self.qso_feed.len() >= MAX_QSO_FEED {
@@ -2584,13 +2871,49 @@ impl AppState {
                     }
                 }
             }
-            ServerEvent::DgramAck { src, seq, snr_db, .. } => {
-                self.push_chat(
-                    "ACK",
-                    format!("1-shot ACK from {src} (seq={seq}, SNR={:.1} dB)", snr_db.unwrap_or(0.0)),
-                    false,
-                    true,
-                );
+            ServerEvent::DgramAck {
+                src,
+                seq,
+                ok,
+                snr_db,
+                evm_db,
+                rec_gear,
+            } => {
+                if ok {
+                    self.push_chat(
+                        "ACK",
+                        format!(
+                            "Quick ACK from {src} (seq={seq}, SNR={:+.1} dB{})",
+                            snr_db.unwrap_or(0.0),
+                            rec_gear
+                                .as_deref()
+                                .map(|g| format!(", rec={g}"))
+                                .unwrap_or_default()
+                        ),
+                        false,
+                        true,
+                    );
+                } else {
+                    self.push_chat(
+                        "ACK",
+                        format!("No ACK from {src} (seq={seq}) — not acknowledged or canceled"),
+                        false,
+                        true,
+                    );
+                }
+                if self.recent_dgram_acks.len() >= 32 {
+                    self.recent_dgram_acks.pop_front();
+                }
+                self.recent_dgram_acks.push_back(CachedDgramAck {
+                    epoch: self.conn_epoch,
+                    seq,
+                    src: src.clone(),
+                    ok,
+                    snr_db,
+                    evm_db,
+                    rec_gear: rec_gear.clone(),
+                });
+                self.apply_dgram_ack_to_active(&src, seq, ok, snr_db, evm_db, rec_gear);
             }
             ServerEvent::SpotRx(_) => {}
             ServerEvent::TalkgroupRx {
@@ -2897,6 +3220,289 @@ impl AppState {
     }
 
     /// Originator of the bulletin with `bid`, if exactly one known bulletin has that bid.
+    /// Look up heard peer `SIG` / `SIG_INFO` from Fast-QSO pileup or active QSO state (matching
+    /// by base callsign) so TUI manual logging (`l` / `/log`) records P2P / S2S refs like GUI.
+    pub fn heard_fast_qso_sig_for_call(&self, call: &str) -> (String, String) {
+        if let Some(pe) = self
+            .pota_qso
+            .pileup
+            .iter()
+            .find(|p| crate::pota_qso::same_base_callsign(&p.call, call) && !p.sig_info.trim().is_empty())
+        {
+            let sig = if pe.sig.trim().is_empty() {
+                crate::pota_qso::infer_sig_from_ref(&pe.sig_info)
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                pe.sig.trim().to_ascii_uppercase()
+            };
+            if !sig.is_empty() {
+                return (sig, pe.sig_info.trim().to_ascii_uppercase());
+            }
+        }
+        if let Some(a) = &self.pota_qso.active {
+            if crate::pota_qso::same_base_callsign(&a.peer_call, call)
+                && !a.their_sig_info.trim().is_empty()
+            {
+                let sig = if a.their_sig.trim().is_empty() {
+                    crate::pota_qso::infer_sig_from_ref(&a.their_sig_info)
+                        .unwrap_or("")
+                        .to_owned()
+                } else {
+                    a.their_sig.trim().to_ascii_uppercase()
+                };
+                if !sig.is_empty() {
+                    return (sig, a.their_sig_info.trim().to_ascii_uppercase());
+                }
+            }
+        }
+        (String::new(), String::new())
+    }
+
+    /// Reconcile `pota_qso.active.phase` against a `LinkStatus` snapshot (only transitioning to
+    /// `Failed` on genuine terminal failure states, never on intermediate `tx_history` rows).
+    pub(crate) fn reconcile_active_fast_qso_from_status(&mut self, st: &LinkStatus, cur_epoch: u64) {
+        let Some(active) = &mut self.pota_qso.active else {
+            return;
+        };
+        if active.submit_epoch != cur_epoch {
+            return;
+        }
+        let Some(seq) = active.tx_seq else {
+            return;
+        };
+        if matches!(
+            active.phase,
+            crate::pota_qso::FastQsoAckPhase::Acked { .. }
+                | crate::pota_qso::FastQsoAckPhase::NoAck { .. }
+                | crate::pota_qso::FastQsoAckPhase::Failed { .. }
+        ) {
+            return;
+        }
+        if let Some(p) = st
+            .tx_pending
+            .iter()
+            .find(|p| p.seq == seq && p.kind.starts_with("DGRAM"))
+        {
+            if p.state == "sending" {
+                active.phase = crate::pota_qso::FastQsoAckPhase::Transmitting { seq };
+            } else if !matches!(
+                active.phase,
+                crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+            ) {
+                active.phase = crate::pota_qso::FastQsoAckPhase::Queued { seq };
+            }
+            return;
+        }
+        let max_attempts = active.max_retries.saturating_add(1);
+        let sent_cnt = st
+            .tx_history
+            .iter()
+            .filter(|x| {
+                x.seq == seq
+                    && x.kind.starts_with("DGRAM")
+                    && matches!(x.state.as_str(), "sent" | "done")
+            })
+            .count();
+        if let Some(h) = st
+            .tx_history
+            .iter()
+            .rev()
+            .find(|h| h.seq == seq && h.kind.starts_with("DGRAM"))
+        {
+            if matches!(h.state.as_str(), "sent" | "done") {
+                if active.ack_requested {
+                    let attempt = sent_cnt.clamp(1, max_attempts as usize) as u8;
+                    active.phase = crate::pota_qso::FastQsoAckPhase::WaitingAck {
+                        seq,
+                        attempt,
+                        max_attempts,
+                    };
+                } else {
+                    active.phase = crate::pota_qso::FastQsoAckPhase::Idle;
+                }
+            } else if matches!(
+                h.state.as_str(),
+                "expired" | "canceled" | "failed" | "blocked" | "aborted"
+            ) {
+                active.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                    reason: if h.reason.is_empty() {
+                        h.state.clone()
+                    } else {
+                        h.reason.clone()
+                    },
+                };
+            }
+            // Intermediate history entries ("queued", "waiting", "sending") are non-terminal:
+            // keep current phase until the burst reaches "sent" or a genuine terminal failure.
+        }
+    }
+
+    /// Apply a `DGRAM_ACK` event (live or replayed from `recent_dgram_acks`) to `pota_qso.active`,
+    /// using base-callsign matching (ignoring `-SSID` differences such as `-0`) and guarded
+    /// against duplicate auto-ADIF entries.
+    pub(crate) fn apply_dgram_ack_to_active(
+        &mut self,
+        src: &str,
+        seq: u16,
+        ok: bool,
+        snr_db: Option<f32>,
+        evm_db: Option<f32>,
+        rec_gear: Option<String>,
+    ) {
+        let mut auto_entry: Option<QsoLogEntry> = None;
+        let mut notice_msg: Option<String> = None;
+        let dial_hz = self.link_status.as_ref().and_then(|s| s.dial_freq_hz);
+        let manual_hz = self.config.manual_freq_hz;
+        let cur_my_sig = self.config.pota_qso.effective_my_sig();
+        let cur_my_ref = self.config.pota_qso.effective_my_sig_info();
+        let today = Utc::now().date_naive();
+
+        let existing_dupe = self.pota_qso.active.as_ref().is_some_and(|a| {
+            let rf = crate::adif::effective_rf_freq_hz(dial_hz, manual_hz, a.carrier_hz);
+            let band = rf.map(crate::adif::freq_to_band).unwrap_or("");
+            crate::pota_qso::is_dupe_qso(&self.qso_log, &a.peer_call, band, &cur_my_ref, today)
+        });
+
+        if let Some(active) = &mut self.pota_qso.active {
+            let seq_matches = active.tx_seq == Some(seq);
+            let peer_matches = src.is_empty()
+                || crate::pota_qso::same_base_callsign(&active.peer_call, src);
+            if seq_matches && peer_matches {
+                if ok {
+                    active.phase = crate::pota_qso::FastQsoAckPhase::Acked {
+                        seq,
+                        snr_db,
+                        evm_db,
+                        rec_gear,
+                    };
+                    if active.rst_rcvd.is_empty() {
+                        if let Some(s_rep) = snr_db {
+                            active.rst_rcvd = format!("{s_rep:+.0}");
+                        }
+                    }
+                    let is_final_turn = match self.config.pota_qso.role {
+                        crate::pota_qso::FieldQsoRole::Activator => {
+                            matches!(active.stage.as_str(), "EXCH" | "REXCH" | "TU" | "TUNEXT")
+                        }
+                        crate::pota_qso::FieldQsoRole::Hunter => {
+                            matches!(active.stage.as_str(), "REXCH" | "TU" | "TUNEXT")
+                        }
+                    };
+                    if is_final_turn
+                        && self.config.pota_qso.auto_log_on_ack
+                        && !active.auto_logged
+                        && !existing_dupe
+                    {
+                        active.auto_logged = true;
+                        let rf_hz = crate::adif::effective_rf_freq_hz(
+                            dial_hz,
+                            manual_hz,
+                            active.carrier_hz,
+                        );
+                        let submode = if active.gear.starts_with('N')
+                            || active.gear.eq_ignore_ascii_case("G0")
+                        {
+                            "OHF500".to_owned()
+                        } else {
+                            "OHF2800".to_owned()
+                        };
+                        let pair_sig = if !active.their_sig.is_empty()
+                            && !active.their_sig_info.is_empty()
+                        {
+                            (active.their_sig.clone(), active.their_sig_info.clone())
+                        } else {
+                            (String::new(), String::new())
+                        };
+                        let comment = if !pair_sig.1.is_empty() {
+                            format!("{} {} (Quick-ACK)", pair_sig.0, pair_sig.1)
+                        } else if self.config.pota_qso.mode
+                            == crate::pota_qso::FieldQsoMode::Contest
+                            && !self.config.pota_qso.raw_my_ref().is_empty()
+                        {
+                            format!(
+                                "Contest {} (Quick-ACK)",
+                                self.config.pota_qso.raw_my_ref()
+                            )
+                        } else {
+                            "Quick-ACK QSO".to_owned()
+                        };
+                        auto_entry = Some(QsoLogEntry {
+                            call: active.peer_call.clone(),
+                            utc: Utc::now(),
+                            freq_hz: rf_hz,
+                            submode,
+                            rst_sent: if active.rst_sent.is_empty() {
+                                "+00".into()
+                            } else {
+                                active.rst_sent.clone()
+                            },
+                            rst_rcvd: if active.rst_rcvd.is_empty() {
+                                "+00".into()
+                            } else {
+                                active.rst_rcvd.clone()
+                            },
+                            gridsquare: active.their_grid.clone(),
+                            comment,
+                            my_call: self.config.callsign.trim().to_ascii_uppercase(),
+                            my_grid: self.config.grid.trim().to_owned(),
+                            my_sig: cur_my_sig.clone(),
+                            my_sig_info: cur_my_ref.clone(),
+                            sig: pair_sig.0,
+                            sig_info: pair_sig.1,
+                        });
+                    } else {
+                        notice_msg = Some(format!(
+                            "Quick ACK from {} ({:+.0} dB){}",
+                            active.peer_call,
+                            snr_db.unwrap_or(0.0),
+                            if active.auto_logged || existing_dupe {
+                                " (already logged)."
+                            } else {
+                                " — waiting reply."
+                            }
+                        ));
+                    }
+                } else {
+                    active.phase = crate::pota_qso::FastQsoAckPhase::NoAck { seq };
+                    notice_msg = Some(format!(
+                        "Turn to {} (seq={seq}) was not acknowledged or was canceled.",
+                        active.peer_call
+                    ));
+                }
+            }
+        }
+        if let Some(entry) = auto_entry {
+            let logged_call = entry.call.clone();
+            let band = entry
+                .freq_hz
+                .map(crate::adif::freq_to_band)
+                .unwrap_or("");
+            self.qso_log.push(entry.clone());
+            self.pota_qso.last_auto_logged = Some(entry.clone());
+            self.pending_auto_logs.push(entry);
+            self.pota_qso.remove_from_pileup(&logged_call);
+            self.pota_qso
+                .refresh_dupes(&self.qso_log, band, &cur_my_ref, today);
+            let stats = crate::pota_qso::compute_activation_stats(
+                &self.qso_log,
+                &self.config.pota_qso,
+                today,
+            );
+            let prog = if stats.target_qsos > 0 {
+                let done = if stats.activated { " ACTIVATED!" } else { "" };
+                format!(" ({}/{}{done})", stats.unique_calls_today, stats.target_qsos)
+            } else {
+                String::new()
+            };
+            self.set_last_notice(format!(
+                "ACKed & auto-logged {logged_call}{prog} — Undo available."
+            ));
+        } else if let Some(msg) = notice_msg {
+            self.set_last_notice(msg);
+        }
+    }
+
     pub fn bulletin_unique_orig(&self, bid: u16) -> Option<String> {
         let mut origs: Vec<&str> = self
             .bulletins
@@ -3430,6 +4036,7 @@ impl AppController {
             } else {
                 (None, false, false)
             };
+            flush_pending_auto_logs_with(&st_ev, append_adif);
             if hop_gen_bump {
                 hop_gen_ev.fetch_add(1, Ordering::SeqCst);
             }
@@ -3809,6 +4416,19 @@ impl AppController {
         }
         {
             let mut st = self.state.lock().unwrap();
+            if let Some(a) = &mut st.pota_qso.active {
+                if matches!(
+                    a.phase,
+                    crate::pota_qso::FastQsoAckPhase::Submitting
+                        | crate::pota_qso::FastQsoAckPhase::Queued { .. }
+                        | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
+                        | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+                ) {
+                    a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                        reason: "aborted".into(),
+                    };
+                }
+            }
             st.set_last_notice("Aborted active session / TX queue.");
         }
         (self.wake_ui)();
@@ -4013,6 +4633,8 @@ impl AppController {
             ack_req: false,
             carrier_hz,
             backoff_ms: 0.0,
+            max_retries: None,
+            retry_timeout_sec: None,
         };
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
@@ -4091,6 +4713,766 @@ impl AppController {
             }
             wake();
         });
+    }
+
+    /// Update and persist the Field / POTA / SOTA Fast-QSO configuration.
+    pub fn set_pota_qso_config(&self, mut cfg: crate::pota_qso::PotaQsoConfig) {
+        cfg.sanitize();
+        {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            let rf = crate::adif::effective_rf_freq_hz(
+                st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                st.config.manual_freq_hz,
+                st.active_slot_hz,
+            );
+            let band = rf.map(crate::adif::freq_to_band).unwrap_or("");
+            let my_ref = cfg.effective_my_sig_info();
+            st.config.pota_qso = cfg;
+            st.pota_qso
+                .refresh_dupes(&st.qso_log, band, &my_ref, Utc::now().date_naive());
+        }
+        self.save_config();
+        (self.wake_ui)();
+    }
+
+    pub fn clear_pota_pileup(&self) {
+        self.state.lock().unwrap().pota_qso.pileup.clear();
+        (self.wake_ui)();
+    }
+
+    /// Send a Rapid / Field QSO `CQ` burst on `StreamId::Qso` (compact CBOR in Field mode when
+    /// enabled, or formatted text in Casual mode), honoring explicit narrow gear selection or
+    /// auto-selecting `N1` on narrow slots.
+    pub fn send_fast_qso_cq(&self, carrier_hz: Option<f32>) {
+        let (my_call, my_grid, cfg, casual_tmpl, eff_slot, narrow_only) = {
+            let st = self.state.lock().unwrap();
+            (
+                st.config.callsign.trim().to_ascii_uppercase(),
+                st.config.grid.trim().to_ascii_uppercase(),
+                st.config.pota_qso.clone(),
+                st.config.rapid_qso_cq.clone(),
+                carrier_hz.unwrap_or(st.active_slot_hz),
+                st.effective_narrow_only(),
+            )
+        };
+        if my_call.is_empty() || my_call == "N0CALL" {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice("Set your callsign in Setup before transmitting CQ.");
+            (self.wake_ui)();
+            return;
+        }
+        let explicit_narrow = cfg.narrow_gear != crate::pota_qso::NarrowQsoGear::Auto;
+        let is_narrow = explicit_narrow
+            || narrow_only
+            || (eff_slot - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
+        let gear = if is_narrow {
+            crate::pota_qso::select_narrow_qso_gear(cfg.narrow_gear, true, None, None)
+        } else {
+            "G2".to_owned()
+        };
+        let (wire_bytes, human_text) = if cfg.effective_use_cbor() {
+            let my_ref = cfg.raw_my_ref();
+            let note = match cfg.mode {
+                crate::pota_qso::FieldQsoMode::Contest => "TEST".to_owned(),
+                // Omit redundant "POTA"/"SOTA" note when `reference` already carries the park/summit ref.
+                _ if !my_ref.is_empty() => String::new(),
+                _ => cfg.mode.sig_tag().to_owned(),
+            };
+            let msg = crate::pota_qso::QsoMessage {
+                stage: "CQ".to_owned(),
+                exchange: my_grid.clone(),
+                tu_call: String::new(),
+                reference: my_ref,
+                snr_db: None,
+                rec_gear: String::new(),
+                note,
+            };
+            let human = msg.format_human("CQ");
+            (msg.pack_cbor(), human)
+        } else {
+            let txt = crate::pota_qso::format_field_cq_text(&cfg, &casual_tmpl, &my_call, &my_grid);
+            (txt.as_bytes().to_vec(), txt)
+        };
+        self.send_fast_qso_raw(
+            "CQ",
+            "CQ",
+            wire_bytes,
+            human_text,
+            gear,
+            eff_slot,
+            false,
+            0,
+            None,
+            None,
+        );
+    }
+
+    /// Send a unicast 2-turn Fast-QSO exchange (`CALL`, `EXCH`, `REXCH`, `TU`, `TUNEXT`, `AGN`)
+    /// with Quick-ACK (`FLAG_ACK_REQ`) and automatic Chase `rv=3` retries when enabled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_fast_qso_turn(
+        &self,
+        peer: &str,
+        stage: &str,
+        exchange: &str,
+        tu_call: Option<&str>,
+        carrier_hz: Option<f32>,
+        their_grid: &str,
+        their_sig: &str,
+        their_sig_info: &str,
+        rst_sent: &str,
+        rst_rcvd: &str,
+    ) {
+        let dst_norm = peer.trim().to_ascii_uppercase();
+        if dst_norm.is_empty() {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice("Enter or select a callsign to work first.");
+            (self.wake_ui)();
+            return;
+        }
+        let stage_up = stage.trim().to_ascii_uppercase();
+        let (
+            my_call,
+            my_grid,
+            cfg,
+            eff_slot,
+            narrow_only,
+            heard_snr,
+            heard_rec_gear,
+            pileup_match,
+            prev_auto_logged,
+        ) = {
+            let st = self.state.lock().unwrap();
+            let pileup = st
+                .pota_qso
+                .pileup
+                .iter()
+                .find(|p| crate::pota_qso::same_base_callsign(&p.call, &dst_norm))
+                .cloned();
+            let heard = st
+                .heard
+                .get(&dst_norm)
+                .or_else(|| {
+                    st.heard
+                        .values()
+                        .find(|h| crate::pota_qso::same_base_callsign(&h.callsign, &dst_norm))
+                })
+                .cloned();
+            let slot = carrier_hz
+                .or_else(|| pileup.as_ref().map(|p| p.carrier_hz))
+                .or_else(|| heard.as_ref().map(|h| h.carrier_hz))
+                .unwrap_or(st.active_slot_hz);
+            let snr = pileup
+                .as_ref()
+                .map(|p| p.snr_db)
+                .or_else(|| heard.as_ref().map(|h| h.snr_db));
+            let rec_g = pileup
+                .as_ref()
+                .map(|p| p.rec_gear.clone())
+                .filter(|g| !g.is_empty());
+            let prev_logged = st.pota_qso.active.as_ref().is_some_and(|a| {
+                a.auto_logged && crate::pota_qso::same_base_callsign(&a.peer_call, &dst_norm)
+            });
+            (
+                st.config.callsign.trim().to_ascii_uppercase(),
+                st.config.grid.trim().to_ascii_uppercase(),
+                st.config.pota_qso.clone(),
+                slot,
+                st.effective_narrow_only(),
+                snr,
+                rec_g,
+                pileup,
+                prev_logged,
+            )
+        };
+        if my_call.is_empty() || my_call == "N0CALL" {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice("Set your callsign in Setup before transmitting.");
+            (self.wake_ui)();
+            return;
+        }
+
+        // Auto-follow the caller's narrow slot so the UI reflects where we are replying.
+        {
+            let mut st = self.state.lock().unwrap();
+            st.active_slot_hz = eff_slot;
+        }
+
+        let explicit_narrow = cfg.narrow_gear != crate::pota_qso::NarrowQsoGear::Auto;
+        let is_narrow = explicit_narrow
+            || narrow_only
+            || (eff_slot - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
+        let gear = if is_narrow {
+            crate::pota_qso::select_narrow_qso_gear(
+                cfg.narrow_gear,
+                false,
+                heard_snr,
+                heard_rec_gear.as_deref(),
+            )
+        } else {
+            "G2".to_owned()
+        };
+        // Parse plausible dB SNR (-40..=+60 dB) so RST values like "599" never encode as +599dB.
+        let cleaned_rst = rst_sent
+            .trim()
+            .trim_end_matches("dB")
+            .trim_end_matches("db")
+            .trim_end_matches("DB")
+            .trim();
+        let snr_i32 = cleaned_rst
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && (-40.0..=60.0).contains(v))
+            .or(heard_snr.filter(|v| v.is_finite() && (-40.0..=60.0).contains(v)))
+            .map(|v| v.round() as i32);
+        let eff_rst_sent = if !rst_sent.trim().is_empty() {
+            rst_sent.trim().to_owned()
+        } else {
+            snr_i32
+                .map(|s| format!("{s:+}"))
+                .unwrap_or_else(|| "+00".into())
+        };
+        let eff_rst_rcvd = if !rst_rcvd.trim().is_empty() {
+            rst_rcvd.trim().to_owned()
+        } else {
+            pileup_match
+                .as_ref()
+                .and_then(|p| p.their_snr_db)
+                .map(|s| format!("{s:+}"))
+                .unwrap_or_default()
+        };
+        let eff_their_grid = if !their_grid.trim().is_empty() {
+            their_grid.trim().to_owned()
+        } else {
+            pileup_match
+                .as_ref()
+                .map(|p| p.grid.clone())
+                .unwrap_or_default()
+        };
+        let eff_their_sig_info = if !their_sig_info.trim().is_empty() {
+            their_sig_info.trim().to_ascii_uppercase()
+        } else {
+            pileup_match
+                .as_ref()
+                .map(|p| p.sig_info.clone())
+                .unwrap_or_default()
+        };
+        let eff_their_sig = if eff_their_sig_info.is_empty() {
+            String::new()
+        } else if let Some(inferred) = crate::pota_qso::infer_sig_from_ref(&eff_their_sig_info) {
+            inferred.to_owned()
+        } else if !their_sig.trim().is_empty() {
+            their_sig.trim().to_ascii_uppercase()
+        } else {
+            pileup_match
+                .as_ref()
+                .map(|p| p.sig.clone())
+                .unwrap_or_default()
+        };
+
+        let my_ref = cfg.raw_my_ref();
+        let exch_txt = if !exchange.trim().is_empty() {
+            exchange.trim().to_owned()
+        } else {
+            my_grid.clone()
+        };
+        let tu_norm = tu_call
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty());
+        // Never transmit a malformed `TUNEXT` with an empty `tu_call`: downgrade to `EXCH`.
+        let eff_stage = if stage_up == "TUNEXT" && tu_norm.is_none() {
+            "EXCH".to_owned()
+        } else {
+            stage_up
+        };
+
+        let (wire_bytes, human_text) = if cfg.effective_use_cbor() {
+            let msg = crate::pota_qso::QsoMessage {
+                stage: eff_stage.clone(),
+                exchange: exch_txt,
+                tu_call: tu_norm.clone().unwrap_or_default(),
+                reference: my_ref,
+                snr_db: snr_i32,
+                rec_gear: if is_narrow {
+                    crate::pota_qso::select_narrow_qso_gear(
+                        crate::pota_qso::NarrowQsoGear::Auto,
+                        false,
+                        heard_snr,
+                        None,
+                    )
+                } else {
+                    String::new()
+                },
+                note: String::new(),
+            };
+            let human = msg.format_human(&dst_norm);
+            (msg.pack_cbor(), human)
+        } else {
+            let txt = match eff_stage.as_str() {
+                "TU" => format!("{dst_norm} DE {my_call} RRR {eff_rst_sent} 73"),
+                "TUNEXT" => format!(
+                    "TU {} | {dst_norm} DE {my_call} {eff_rst_sent} {exch_txt}",
+                    tu_norm.as_deref().unwrap_or("")
+                ),
+                _ => format!("{dst_norm} DE {my_call} {eff_rst_sent} {exch_txt}")
+                    .trim()
+                    .to_owned(),
+            };
+            (txt.as_bytes().to_vec(), txt)
+        };
+
+        let ack_req = cfg.effective_quick_ack();
+        let max_retries = if ack_req {
+            cfg.max_retries.min(crate::pota_qso::MAX_FAST_QSO_RETRIES)
+        } else {
+            0
+        };
+        let retry_timeout = if ack_req {
+            Some(crate::pota_qso::recommended_retry_timeout_sec(&gear))
+        } else {
+            None
+        };
+
+        let active_ctx = crate::pota_qso::ActiveFastQso {
+            submit_id: 0,
+            peer_call: dst_norm.clone(),
+            carrier_hz: eff_slot,
+            gear: gear.clone(),
+            stage: eff_stage.clone(),
+            tx_seq: None,
+            submit_epoch: self.state.lock().unwrap().conn_epoch,
+            ack_requested: ack_req,
+            max_retries,
+            phase: crate::pota_qso::FastQsoAckPhase::Submitting,
+            rst_sent: eff_rst_sent,
+            rst_rcvd: eff_rst_rcvd,
+            their_grid: eff_their_grid,
+            their_sig: eff_their_sig,
+            their_sig_info: eff_their_sig_info,
+            tu_prev_call: tu_norm,
+            auto_logged: prev_auto_logged,
+            started_utc: Utc::now(),
+        };
+
+        self.send_fast_qso_raw(
+            &dst_norm,
+            &eff_stage,
+            wire_bytes,
+            human_text,
+            gear,
+            eff_slot,
+            ack_req,
+            max_retries,
+            retry_timeout,
+            Some(active_ctx),
+        );
+    }
+
+    /// Tail-end `TUNEXT`: thank `current_peer` (falling back to the active Fast-QSO peer, or
+    /// sending `EXCH` if no prior peer exists) and immediately send exchange to the next waiting
+    /// non-dupe caller in `pota_qso.pileup` in a single narrow burst!
+    pub fn send_fast_qso_tu_next(&self, current_peer: &str) -> Option<String> {
+        let (eff_cur, next_entry) = {
+            let st = self.state.lock().unwrap();
+            let cur = if !current_peer.trim().is_empty() {
+                current_peer.trim().to_ascii_uppercase()
+            } else {
+                st.pota_qso
+                    .active
+                    .as_ref()
+                    .map(|a| a.peer_call.clone())
+                    .unwrap_or_default()
+            };
+            let next = st.pota_qso.next_pileup_excluding(&cur).cloned();
+            (cur, next)
+        };
+        let Some(next) = next_entry else {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice("No other waiting stations in the pileup queue for TU+Next.");
+            (self.wake_ui)();
+            return None;
+        };
+        let next_call = next.call.clone();
+        let (stage, tu_opt) = if eff_cur.is_empty() {
+            ("EXCH", None)
+        } else {
+            ("TUNEXT", Some(eff_cur.as_str()))
+        };
+        self.send_fast_qso_turn(
+            &next.call,
+            stage,
+            "",
+            tu_opt,
+            Some(next.carrier_hz),
+            &next.grid,
+            &next.sig,
+            &next.sig_info,
+            &format!("{:+.0}", next.snr_db),
+            &next
+                .their_snr_db
+                .map(|s| format!("{s:+}"))
+                .unwrap_or_default(),
+        );
+        Some(next_call)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_fast_qso_raw(
+        &self,
+        dst_norm: &str,
+        _stage: &str,
+        wire_bytes: Vec<u8>,
+        human_text: String,
+        gear: String,
+        eff_slot: f32,
+        ack_req: bool,
+        max_retries: u8,
+        retry_timeout_sec: Option<f64>,
+        active_ctx: Option<crate::pota_qso::ActiveFastQso>,
+    ) {
+        let (chat_id, submit_epoch) = {
+            let mut st = self.state.lock().unwrap();
+            let mc = st.config.callsign.trim().to_ascii_uppercase();
+            let epoch = st.conn_epoch;
+            let is_narrow_gear = ohf_proto::GearId::from_str_id(&gear)
+                .map(ohf_proto::GearId::is_narrow)
+                .unwrap_or(false);
+            let eff_carrier = if is_narrow_gear {
+                eff_slot
+            } else {
+                ohf_proto::USB_CARRIER_HZ
+            };
+            let tx_rf_hz = crate::adif::effective_rf_freq_hz(
+                st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                st.config.manual_freq_hz,
+                eff_carrier,
+            );
+            let id = st.push_chat_with_status(
+                format!("{mc} -> {dst_norm}"),
+                human_text.clone(),
+                true,
+                false,
+                Some(ChatTxStatus::Submitting { epoch }),
+            );
+            if let Some(m) = st.chat_mut_by_id(id) {
+                m.rf_freq_hz = tx_rf_hz;
+            }
+            if st.qso_feed.len() >= MAX_QSO_FEED {
+                st.qso_feed.pop_front();
+            }
+            st.qso_feed.push_back(QsoFeedItem {
+                utc: Utc::now(),
+                src: mc,
+                dst: dst_norm.to_owned(),
+                carrier_hz: eff_carrier,
+                rf_freq_hz: tx_rf_hz,
+                gear: gear.clone(),
+                snr_db: None,
+                text: human_text,
+                addressed_to_us: false,
+            });
+            if let Some(mut ctx) = active_ctx {
+                ctx.submit_id = id;
+                ctx.submit_epoch = epoch;
+                st.pota_qso.active = Some(ctx);
+            }
+            (id, epoch)
+        };
+        (self.wake_ui)();
+        let track_active = dst_norm != "CQ";
+        let cmd = ControlCmd::DgramTx {
+            dst: dst_norm.to_owned(),
+            data_b64: B64.encode(&wire_bytes),
+            gear: Some(gear),
+            stream_id: StreamId::Qso as u8,
+            seq: None,
+            rv: 0,
+            ack_req,
+            carrier_hz: Some(eff_slot),
+            backoff_ms: 0.0,
+            max_retries: if ack_req && max_retries > 0 {
+                Some(max_retries)
+            } else {
+                None
+            },
+            retry_timeout_sec: if ack_req { retry_timeout_sec } else { None },
+        };
+        let conn = self.conn.lock().unwrap().clone();
+        let st_c = Arc::clone(&self.state);
+        let wake = Arc::clone(&self.wake_ui);
+        thread::spawn(move || {
+            let Some(c) = conn else {
+                if let Ok(mut s) = st_c.lock() {
+                    if let Some(m) = s.chat_mut_by_id(chat_id) {
+                        m.tx_status = Some(ChatTxStatus::Terminal {
+                            seq: None,
+                            state: "failed".into(),
+                            reason: "modem offline".into(),
+                        });
+                    }
+                    if track_active {
+                        if let Some(a) = &mut s.pota_qso.active {
+                            if a.submit_id == chat_id && a.submit_epoch == submit_epoch {
+                                a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                                    reason: "modem offline".into(),
+                                };
+                            }
+                        }
+                    }
+                    s.set_last_notice("Modem is offline — Fast-QSO burst not sent.");
+                }
+                wake();
+                return;
+            };
+            match c.send_cmd(&cmd) {
+                Ok(resp) => {
+                    let seq = resp.extra.get("seq").and_then(|v| v.as_u64()).map(|v| v as u16);
+                    if let Ok(mut s) = st_c.lock() {
+                        if resp.ok {
+                            if let Some(seq) = seq {
+                                let cur_epoch = s.conn_epoch;
+                                if let Some(m) = s.chat_mut_by_id(chat_id) {
+                                    m.tx_seq = Some(seq);
+                                    if cur_epoch == submit_epoch {
+                                        m.tx_status = Some(ChatTxStatus::Dgram {
+                                            epoch: submit_epoch,
+                                            seq,
+                                            state: "queued".into(),
+                                            reason: String::new(),
+                                            expires_in_sec: None,
+                                        });
+                                    } else {
+                                        m.tx_status = Some(ChatTxStatus::Terminal {
+                                            seq: Some(seq),
+                                            state: "canceled".into(),
+                                            reason: "modem disconnected".into(),
+                                        });
+                                    }
+                                }
+                                if track_active {
+                                    let mut matched_active = false;
+                                    if let Some(a) = &mut s.pota_qso.active {
+                                        if a.submit_id == chat_id && a.submit_epoch == submit_epoch {
+                                            a.tx_seq = Some(seq);
+                                            matched_active = true;
+                                            if cur_epoch == submit_epoch {
+                                                a.phase = crate::pota_qso::FastQsoAckPhase::Queued { seq };
+                                            } else {
+                                                a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                                                    reason: "modem disconnected".into(),
+                                                };
+                                            }
+                                        }
+                                    }
+                                    if matched_active && cur_epoch == submit_epoch {
+                                        // Replay any early `DGRAM_ACK` that raced ahead of this TCP reply.
+                                        let early_ack = s
+                                            .recent_dgram_acks
+                                            .iter()
+                                            .rev()
+                                            .find(|a| a.epoch == cur_epoch && a.seq == seq)
+                                            .cloned();
+                                        if let Some(ea) = early_ack {
+                                            s.apply_dgram_ack_to_active(
+                                                &ea.src,
+                                                ea.seq,
+                                                ea.ok,
+                                                ea.snr_db,
+                                                ea.evm_db,
+                                                ea.rec_gear,
+                                            );
+                                        } else if let Some(ls) = s.link_status.clone() {
+                                            s.reconcile_active_fast_qso_from_status(&ls, cur_epoch);
+                                        }
+                                    }
+                                }
+                                if cur_epoch == submit_epoch {
+                                    s.reconcile_dgram_status_for_msg(chat_id);
+                                }
+                            }
+                        } else {
+                            let err = resp.error.unwrap_or_else(|| "Modem rejected the QSO burst".into());
+                            if let Some(m) = s.chat_mut_by_id(chat_id) {
+                                m.tx_seq = seq;
+                                m.tx_status = Some(ChatTxStatus::Terminal {
+                                    seq,
+                                    state: "failed".into(),
+                                    reason: err.clone(),
+                                });
+                            }
+                            if track_active {
+                                if let Some(a) = &mut s.pota_qso.active {
+                                    if a.submit_id == chat_id && a.submit_epoch == submit_epoch {
+                                        a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                                            reason: err.clone(),
+                                        };
+                                    }
+                                }
+                            }
+                            s.set_last_notice(err);
+                        }
+                    }
+                }
+                Err(e) => {
+                    let err = e.to_string();
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "failed".into(),
+                                reason: err.clone(),
+                            });
+                        }
+                        if track_active {
+                            if let Some(a) = &mut s.pota_qso.active {
+                                if a.submit_id == chat_id && a.submit_epoch == submit_epoch {
+                                    a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                                        reason: err.clone(),
+                                    };
+                                }
+                            }
+                        }
+                        s.set_last_notice(err);
+                    }
+                }
+            }
+            flush_pending_auto_logs_with(&st_c, append_adif);
+            wake();
+        });
+    }
+
+    /// Undo the most recent auto-logged QSO: cancels any unflushed pending write, tombstones any
+    /// in-flight async flush so it skips/strips its write, removes it from `AppState.qso_log`, and
+    /// atomically strips the matching record from `ohf_qso_log.adi`.
+    pub fn undo_last_auto_qso(&self) -> bool {
+        let (removed, path_s, was_pending, was_flushing) = {
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
+            let Some(last) = st.pota_qso.last_auto_logged.take() else {
+                st.set_last_notice("No recent auto-logged QSO to undo.");
+                return false;
+            };
+            if let Some(pos) = st.qso_log.iter().rposition(|e| e == &last) {
+                st.qso_log.remove(pos);
+            }
+            let was_pending =
+                if let Some(ppos) = st.pending_auto_logs.iter().rposition(|e| e == &last) {
+                    st.pending_auto_logs.remove(ppos);
+                    true
+                } else {
+                    false
+                };
+            let was_flushing = if !was_pending && st.flushing_auto_logs.iter().any(|e| e == &last) {
+                st.tombstoned_auto_logs.push(last.clone());
+                true
+            } else {
+                false
+            };
+            let rf = crate::adif::effective_rf_freq_hz(
+                st.link_status.as_ref().and_then(|s| s.dial_freq_hz),
+                st.config.manual_freq_hz,
+                st.active_slot_hz,
+            );
+            let band = rf.map(crate::adif::freq_to_band).unwrap_or("");
+            let my_ref = st.config.pota_qso.effective_my_sig_info();
+            st.pota_qso
+                .refresh_dupes(&st.qso_log, band, &my_ref, Utc::now().date_naive());
+            (
+                last,
+                st.config.adif_log_path.clone(),
+                was_pending,
+                was_flushing,
+            )
+        };
+        if was_pending {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(format!(
+                "Undid auto-logged QSO with {} (canceled before disk write).",
+                removed.call
+            ));
+            (self.wake_ui)();
+            return true;
+        }
+        if was_flushing {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(format!(
+                "Undid auto-logged QSO with {} (canceling in-flight ADIF write).",
+                removed.call
+            ));
+            (self.wake_ui)();
+            return true;
+        }
+        let disk_res = crate::adif::remove_adif_record(Path::new(&path_s), &removed);
+        {
+            let mut st = self.state.lock().unwrap();
+            match disk_res {
+                Ok(true) => st.set_last_notice(format!(
+                    "Undid auto-logged QSO with {} (removed from {path_s}).",
+                    removed.call
+                )),
+                Ok(false) => st.set_last_notice(format!(
+                    "Removed {} from session log (record was not found on disk in {path_s}).",
+                    removed.call
+                )),
+                Err(e) => st.set_last_notice(format!(
+                    "Removed {} from session log, but ADIF undo failed: {e}",
+                    removed.call
+                )),
+            }
+        }
+        (self.wake_ui)();
+        true
+    }
+
+    /// 1-button `OHFD30` Self-Spot in the `2500–2700 Hz` sub-band (Schema 5 `self_spot` with exact
+    /// integer RF frequency + `OHF500`/`OHF2800` mode + park ref, or Schema 0 beacon fallback).
+    /// Returns `Err(reason)` without transmitting when `my_ref` cannot be encoded in Schema 5.
+    pub fn send_pota_ohfd_self_spot(&self) -> Result<String, String> {
+        let (dial_hz, slot_hz, is_narrow, cfg, blocked) = {
+            let st = self.state.lock().unwrap();
+            let call = st.config.callsign.trim().to_ascii_uppercase();
+            let blocked = call.is_empty()
+                || call == "N0CALL"
+                || st.ohfd_repeat.active
+                || st.ohfd_hop.active;
+            let dial = st
+                .link_status
+                .as_ref()
+                .and_then(|s| s.dial_freq_hz)
+                .filter(|d| d.is_finite() && *d >= 100_000.0)
+                .or_else(|| {
+                    (st.config.manual_freq_hz.is_finite() && st.config.manual_freq_hz >= 100_000.0)
+                        .then_some(st.config.manual_freq_hz)
+                });
+            let explicit_narrow =
+                st.config.pota_qso.narrow_gear != crate::pota_qso::NarrowQsoGear::Auto;
+            let is_narrow = explicit_narrow
+                || st.effective_narrow_only()
+                || (st.active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
+            (dial, st.active_slot_hz, is_narrow, st.config.pota_qso.clone(), blocked)
+        };
+        let (schema, payload, summary) = match crate::pota_qso::build_pota_ohfd_self_spot_payload(
+            dial_hz, slot_hz, is_narrow, &cfg,
+        ) {
+            Ok(v) => v,
+            Err(reason) => {
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.set_last_notice(reason.clone());
+                }
+                (self.wake_ui)();
+                return Err(reason);
+            }
+        };
+        if !blocked {
+            let mut st = self.state.lock().unwrap();
+            st.pota_qso.last_spot_utc = Some(Utc::now());
+            st.pota_qso.last_spot_summary = summary.clone();
+            st.set_last_notice(format!("Transmitting {summary}..."));
+        }
+        self.send_ohfd_payload("OHFD30", schema, payload, None);
+        Ok(summary)
     }
 
     pub fn send_file(&self, path: &Path) {
@@ -4429,6 +5811,30 @@ impl AppController {
     }
 
     pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<String>) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if let Some(a) = &mut st.pota_qso.active {
+                let seq_matches = seq.is_none() || a.tx_seq == seq;
+                let kind_matches = kind
+                    .as_deref()
+                    .is_none_or(|k| k.trim().to_ascii_uppercase().starts_with("DGRAM"));
+                if seq_matches
+                    && kind_matches
+                    && matches!(
+                        a.phase,
+                        crate::pota_qso::FastQsoAckPhase::Submitting
+                            | crate::pota_qso::FastQsoAckPhase::Queued { .. }
+                            | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
+                            | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
+                    )
+                {
+                    a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
+                        reason: "canceled".into(),
+                    };
+                }
+            }
+        }
+        (self.wake_ui)();
         self.send_cmd_async(ControlCmd::TxCancel { seq, kind });
     }
 
@@ -4934,7 +6340,8 @@ impl AppController {
 
     pub fn log_qso(&self, mut entry: QsoLogEntry) {
         let path_s = {
-            let mut st = self.state.lock().unwrap();
+            let mut guard = self.state.lock().unwrap();
+            let st = &mut *guard;
             if let Some(eff) = st.coaching.latest_efficiency(Instant::now()) {
                 if eff.peer.eq_ignore_ascii_case(entry.call.trim()) && !entry.comment.contains("PPV") {
                     let eb = eff
@@ -4949,7 +6356,30 @@ impl AppController {
                     }
                 }
             }
+            if entry.my_call.trim().is_empty() {
+                entry.my_call = st.config.callsign.trim().to_ascii_uppercase();
+            }
+            if entry.my_grid.trim().is_empty() {
+                entry.my_grid = st.config.grid.trim().to_owned();
+            }
+            if entry.my_sig.trim().is_empty() && !st.config.pota_qso.effective_my_sig().is_empty() {
+                entry.my_sig = st.config.pota_qso.effective_my_sig();
+            }
+            if entry.my_sig_info.trim().is_empty()
+                && !st.config.pota_qso.effective_my_sig_info().is_empty()
+            {
+                entry.my_sig_info = st.config.pota_qso.effective_my_sig_info();
+            }
+            let band = entry
+                .freq_hz
+                .map(crate::adif::freq_to_band)
+                .unwrap_or("");
+            let my_ref = st.config.pota_qso.effective_my_sig_info();
+            let today = Utc::now().date_naive();
             st.qso_log.push(entry.clone());
+            st.pota_qso.remove_from_pileup(&entry.call);
+            st.pota_qso
+                .refresh_dupes(&st.qso_log, band, &my_ref, today);
             st.config.adif_log_path.clone()
         };
         if let Err(e) = append_adif(Path::new(&path_s), &entry) {
@@ -5128,6 +6558,8 @@ impl AppController {
             ack_req: false,
             carrier_hz,
             backoff_ms: 0.0,
+            max_retries: None,
+            retry_timeout_sec: None,
         });
     }
 
@@ -8799,6 +10231,78 @@ fn extract_maidenhead_grid(text: &str) -> Option<String> {
         ));
     }
     None
+}
+
+/// Flush all queued `pending_auto_logs` to disk outside the `AppState` mutex using a two-phase
+/// `flushing_auto_logs` + `tombstoned_auto_logs` protocol so `undo_last_auto_qso` can never race
+/// with an in-flight async ADIF append.
+pub(crate) fn flush_pending_auto_logs_with<F>(state: &Mutex<AppState>, mut writer: F)
+where
+    F: FnMut(&Path, &QsoLogEntry) -> Result<(), std::io::Error>,
+{
+    let (auto_logs, adif_path) = {
+        let Ok(mut s) = state.lock() else {
+            return;
+        };
+        let logs = std::mem::take(&mut s.pending_auto_logs);
+        if logs.is_empty() {
+            return;
+        }
+        s.flushing_auto_logs.extend(logs.iter().cloned());
+        (logs, s.config.adif_log_path.clone())
+    };
+    for entry in auto_logs {
+        // Phase 1: if Undo tombstoned this entry before the write started, skip disk write cleanly.
+        let skipped = {
+            let Ok(mut s) = state.lock() else {
+                return;
+            };
+            if let Some(tpos) = s.tombstoned_auto_logs.iter().position(|e| e == &entry) {
+                s.tombstoned_auto_logs.remove(tpos);
+                if let Some(fpos) = s.flushing_auto_logs.iter().position(|e| e == &entry) {
+                    s.flushing_auto_logs.remove(fpos);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if skipped {
+            continue;
+        }
+
+        let write_res = if adif_path.is_empty() {
+            Ok(())
+        } else {
+            writer(Path::new(&adif_path), &entry)
+        };
+
+        // Phase 2: remove from `flushing_auto_logs` and check if Undo tombstoned it during write.
+        let was_tombstoned_during_write = {
+            let Ok(mut s) = state.lock() else {
+                return;
+            };
+            if let Some(fpos) = s.flushing_auto_logs.iter().position(|e| e == &entry) {
+                s.flushing_auto_logs.remove(fpos);
+            }
+            if let Err(ref e) = write_res {
+                s.set_last_notice(format!("Auto-log ADIF write error: {e}"));
+            }
+            if let Some(tpos) = s.tombstoned_auto_logs.iter().position(|e| e == &entry) {
+                s.tombstoned_auto_logs.remove(tpos);
+                true
+            } else {
+                false
+            }
+        };
+        if was_tombstoned_during_write && write_res.is_ok() && !adif_path.is_empty() {
+            if let Err(e) = crate::adif::remove_adif_record(Path::new(&adif_path), &entry) {
+                if let Ok(mut s) = state.lock() {
+                    s.set_last_notice(format!("Auto-log ADIF undo cleanup error: {e}"));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

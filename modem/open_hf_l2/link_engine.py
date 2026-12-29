@@ -1005,10 +1005,13 @@ class OpenHFLinkEngine:
                 abort()
             except Exception:
                 pass
+        now = time.monotonic()
         with self._lock:
             self._pending_control_tx.clear()
+            removed_dgrams = list(self._pending_dgrams_tx)
             self._pending_dgrams_tx.clear()
-            for sq in list(self._pending_ack_dgrams.keys()):
+            drained_acks = list(self._pending_ack_dgrams.items())
+            for sq, _ in drained_acks:
                 self._recent_ack_req_dgrams.pop(sq, None)
             self._pending_ack_dgrams.clear()
             self._pending_beacons_tx.clear()
@@ -1019,6 +1022,24 @@ class OpenHFLinkEngine:
             self._tx_event_seq += 1
             self._trace("[L2] Operator ABORT — cleared active session/TX queue and returned to IDLE")
             self._emit_state()
+        queued_seqs = {d.frame.seq for d in removed_dgrams}
+        queued_ack_evts = [
+            {
+                "src": d.frame.dst.format(),
+                "ack_seq": d.frame.seq,
+                "ok": False,
+                "snr_db": None,
+                "evm_db": None,
+                "rec_gear": None,
+            }
+            for d in removed_dgrams
+            if d.frame.is_ack_req
+        ]
+        for d in removed_dgrams:
+            self._drop_pending_item(d, "aborted", "aborted by operator", now)
+        self._emit_canceled_ack_dgrams(
+            drained_acks, queued_seqs, queued_ack_evts, "aborted", "aborted by operator"
+        )
 
     def set_accept_inbound_connects(self, accept: bool) -> None:
         accept_b = bool(accept)
@@ -1768,7 +1789,13 @@ class OpenHFLinkEngine:
             eff_retries = max(0, min(3, int(max_retries))) if (ack_req and not dst.broadcast) else 0
             # Auto-retry DGRAMs always start at self-decodable RV0 before Chase `rv = 3` retries.
             use_rv = 0 if eff_retries > 0 else max(0, min(3, int(rv)))
-            default_retry_sec = 10.0 if is_narrow_gear(g) else 6.0
+            # Match Rust ohf-l2: G0/N0 allow 12.5 s headroom over a 7.94 s G0 SACK + turnaround/LBT.
+            if g in ("G0", "N0"):
+                default_retry_sec = 12.5
+            elif is_narrow_gear(g):
+                default_retry_sec = 9.5
+            else:
+                default_retry_sec = 6.0
             if retry_timeout_sec is not None and math.isfinite(float(retry_timeout_sec)):
                 eff_timeout_sec = max(2.0, min(60.0, float(retry_timeout_sec)))
             else:
@@ -1828,19 +1855,38 @@ class OpenHFLinkEngine:
 
     def cancel_pending_dgrams(self) -> int:
         """Immediately cancel all queued (not-yet-transmitted) datagrams (e.g. Escape key in QSO/contest)."""
+        now = time.monotonic()
         with self._lock:
             removed = list(self._pending_dgrams_tx)
             queued_seqs = {d.frame.seq for d in removed}
+            drained_acks = list(self._pending_ack_dgrams.items())
             extra = 0
-            for sq in list(self._pending_ack_dgrams.keys()):
+            for sq, _ in drained_acks:
                 self._recent_ack_req_dgrams.pop(sq, None)
                 if sq not in queued_seqs:
                     extra += 1
             n = len(removed) + extra
             self._pending_dgrams_tx.clear()
             self._pending_ack_dgrams.clear()
+        queued_ack_evts = [
+            {
+                "src": d.frame.dst.format(),
+                "ack_seq": d.frame.seq,
+                "ok": False,
+                "snr_db": None,
+                "evm_db": None,
+                "rec_gear": None,
+            }
+            for d in removed
+            if d.frame.is_ack_req
+        ]
         for d in removed:
-            self._drop_pending_item(d, "canceled", "canceled by operator", time.monotonic())
+            self._drop_pending_item(d, "canceled", "canceled by operator", now)
+        self._emit_canceled_ack_dgrams(
+            drained_acks, queued_seqs, queued_ack_evts, "canceled", "canceled by operator"
+        )
+        if n > 0:
+            self._emit_status()
         return n
 
     def set_monitor_dgrams(self, enabled: bool) -> None:
@@ -2643,18 +2689,61 @@ class OpenHFLinkEngine:
         if th is not None and th is not threading.current_thread() and th.is_alive():
             th.join(timeout=1.5)
 
+    def _emit_canceled_ack_dgrams(
+        self,
+        drained_acks: list[tuple[int, _PendingAckDgram]],
+        queued_seqs: set[int],
+        queued_ack_evts: list[dict[str, Any]],
+        state_label: str,
+        reason: str,
+    ) -> None:
+        evts: list[dict[str, Any]] = []
+        seen_seqs: set[int] = set()
+        for sq, pd in drained_acks:
+            seen_seqs.add(sq)
+            if sq not in queued_seqs:
+                kind = f"DGRAM/{self._port_name(pd.frame.stream_id)}"
+                self._record_tx_item(
+                    state_label,
+                    kind=kind,
+                    seq=sq,
+                    gear=pd.gear_id,
+                    size=len(pd.frame.payload),
+                    reason=reason,
+                    held_sec=0.0,
+                )
+            evts.append(
+                {
+                    "src": pd.frame.dst.format(),
+                    "ack_seq": sq,
+                    "ok": False,
+                    "snr_db": None,
+                    "evm_db": None,
+                    "rec_gear": None,
+                }
+            )
+        for q_ev in queued_ack_evts:
+            if q_ev["ack_seq"] not in seen_seqs:
+                seen_seqs.add(q_ev["ack_seq"])
+                evts.append(q_ev)
+        if evts and self.on_dgram_ack is not None:
+            for ev in evts:
+                self.on_dgram_ack(ev)
+
     def cancel_pending_tx(self, seq: int | None = None, kind: str | None = None) -> int:
         """Cancel one queued transmission (by seq and optional kind) or every pending transmission."""
         now = time.monotonic()
         removed: list[PendingDatagram | PendingBeacon | PendingControl] = []
+        drained_acks: list[tuple[int, _PendingAckDgram]] = []
         extra_timers = 0
         norm_kind = kind.strip().upper() if kind else None
         with self._lock:
             if seq is None:
-                queued_seqs = {d.frame.seq for d in self._pending_dgrams_tx}
-                for sq in list(self._pending_ack_dgrams.keys()):
+                queued_seqs_lock = {d.frame.seq for d in self._pending_dgrams_tx}
+                drained_acks = list(self._pending_ack_dgrams.items())
+                for sq, _ in drained_acks:
                     self._recent_ack_req_dgrams.pop(sq, None)
-                    if sq not in queued_seqs:
+                    if sq not in queued_seqs_lock:
                         extra_timers += 1
                 self._pending_ack_dgrams.clear()
                 removed.extend(self._pending_dgrams_tx)
@@ -2679,7 +2768,9 @@ class OpenHFLinkEngine:
                     if pd is not None:
                         pd_kind = f"DGRAM/{self._port_name(pd.frame.stream_id)}".upper()
                         if norm_kind is None or norm_kind in ("DGRAM", pd_kind):
-                            self._pending_ack_dgrams.pop(target, None)
+                            removed_pd = self._pending_ack_dgrams.pop(target, None)
+                            if removed_pd is not None:
+                                drained_acks.append((target, removed_pd))
                             self._recent_ack_req_dgrams.pop(target, None)
                             if not removed:
                                 extra_timers += 1
@@ -2703,8 +2794,24 @@ class OpenHFLinkEngine:
                         else:
                             keep_c.append(c)
                     self._pending_control_tx[:] = keep_c
+        queued_seqs = {d.frame.seq for d in removed if isinstance(d, PendingDatagram)}
+        queued_ack_evts = [
+            {
+                "src": d.frame.dst.format(),
+                "ack_seq": d.frame.seq,
+                "ok": False,
+                "snr_db": None,
+                "evm_db": None,
+                "rec_gear": None,
+            }
+            for d in removed
+            if isinstance(d, PendingDatagram) and d.frame.is_ack_req
+        ]
         for item in removed:
             self._drop_pending_item(item, "canceled", "canceled by operator", now)
+        self._emit_canceled_ack_dgrams(
+            drained_acks, queued_seqs, queued_ack_evts, "canceled", "canceled by operator"
+        )
         if removed or extra_timers:
             self._emit_status()
         return len(removed) + extra_timers
@@ -2715,7 +2822,8 @@ class OpenHFLinkEngine:
     def _clear_tx_queue_reason(self, reason: str) -> int:
         now = time.monotonic()
         with self._lock:
-            for sq in list(self._pending_ack_dgrams.keys()):
+            drained_acks = list(self._pending_ack_dgrams.items())
+            for sq, _ in drained_acks:
                 self._recent_ack_req_dgrams.pop(sq, None)
             self._pending_ack_dgrams.clear()
             removed: list[PendingDatagram | PendingBeacon | PendingControl] = (
@@ -2725,8 +2833,22 @@ class OpenHFLinkEngine:
             self._pending_beacons_tx.clear()
             self._pending_control_tx.clear()
             self._active_tx_item = None
+        queued_seqs = {d.frame.seq for d in removed if isinstance(d, PendingDatagram)}
+        queued_ack_evts = [
+            {
+                "src": d.frame.dst.format(),
+                "ack_seq": d.frame.seq,
+                "ok": False,
+                "snr_db": None,
+                "evm_db": None,
+                "rec_gear": None,
+            }
+            for d in removed
+            if isinstance(d, PendingDatagram) and d.frame.is_ack_req
+        ]
         for item in removed:
             self._drop_pending_item(item, "canceled", reason, now)
+        self._emit_canceled_ack_dgrams(drained_acks, queued_seqs, queued_ack_evts, "canceled", reason)
         return len(removed)
 
     def tx_queue_status(self) -> dict[str, Any]:

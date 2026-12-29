@@ -1139,26 +1139,24 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('l') => {
-                if let Some((call, _, snr, grid)) = heard_list.get(self.heard_selected) {
-                    let (freq_hz, submode) = {
+                if let Some((call, slot_hz, snr, grid)) = heard_list.get(self.heard_selected) {
+                    let (freq_hz, submode, their_sig, their_sig_info) = {
                         let st = self.ctrl.state.lock().unwrap();
-                        let freq = st
-                            .link_status
-                            .as_ref()
-                            .and_then(|ls| ls.dial_freq_hz)
-                            .or_else(|| {
-                                if st.config.manual_freq_hz > 0.0 {
-                                    Some(st.config.manual_freq_hz)
-                                } else {
-                                    None
-                                }
-                            });
-                        let sub = if st.effective_narrow_only() {
+                        let freq = ohf_app::effective_rf_freq_hz(
+                            st.link_status.as_ref().and_then(|ls| ls.dial_freq_hz),
+                            st.config.manual_freq_hz,
+                            *slot_hz,
+                        );
+                        let is_narrow = st.effective_narrow_only()
+                            || st.config.pota_qso.narrow_gear != ohf_app::NarrowQsoGear::Auto
+                            || (*slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
+                        let sub = if is_narrow {
                             "OHF500".to_owned()
                         } else {
                             "OHF2800".to_owned()
                         };
-                        (freq, sub)
+                        let (sig, sig_info) = st.heard_fast_qso_sig_for_call(call);
+                        (freq, sub, sig, sig_info)
                     };
                     self.ctrl.log_qso(QsoLogEntry {
                         call: call.clone(),
@@ -1169,6 +1167,9 @@ impl TuiApp {
                         rst_rcvd: "+00".into(),
                         gridsquare: grid.clone(),
                         comment: "Logged via ohf-tui".into(),
+                        sig: their_sig,
+                        sig_info: their_sig_info,
+                        ..Default::default()
                     });
                     self.set_notice(format!("Logged ADIF QSO with {call}."), false);
                 } else {
@@ -1178,8 +1179,74 @@ impl TuiApp {
             }
             KeyCode::Char('C') => {
                 self.ctrl.clear_heard();
+                self.ctrl.clear_pota_pileup();
                 self.heard_selected = 0;
-                self.set_notice("Cleared heard stations.", false);
+                self.set_notice("Cleared heard stations & pileup queue.", false);
+                true
+            }
+            KeyCode::Char('w') => {
+                // Work the first non-dupe pileup station if present, otherwise the selected heard station.
+                let target = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    st.pota_qso
+                        .pileup
+                        .iter()
+                        .find(|p| !p.is_dupe)
+                        .or_else(|| st.pota_qso.pileup.front())
+                        .map(|p| p.call.clone())
+                        .or_else(|| heard_list.get(self.heard_selected).map(|(c, _, _, _)| c.clone()))
+                };
+                if let Some(call) = target {
+                    let (outcome, seq_before) = self.run_command(&format!("/work {call}"));
+                    self.show_outcome(outcome, seq_before);
+                } else {
+                    self.set_notice("No caller in pileup or heard list — use /work <CALL>.", true);
+                }
+                true
+            }
+            KeyCode::Char('r') => {
+                let target = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    st.pota_qso
+                        .active
+                        .as_ref()
+                        .map(|a| a.peer_call.clone())
+                        .or_else(|| heard_list.get(self.heard_selected).map(|(c, _, _, _)| c.clone()))
+                };
+                if let Some(call) = target {
+                    let (outcome, seq_before) = self.run_command(&format!("/rr73 {call}"));
+                    self.show_outcome(outcome, seq_before);
+                } else {
+                    self.set_notice("No active QSO peer — use /rr73 <CALL>.", true);
+                }
+                true
+            }
+            KeyCode::Char('t') => {
+                let (outcome, seq_before) = self.run_command("/tunext");
+                self.show_outcome(outcome, seq_before);
+                true
+            }
+            KeyCode::Char('g') => {
+                let mut cfg = self.ctrl.state.lock().unwrap().config.pota_qso.clone();
+                cfg.narrow_gear = cfg.narrow_gear.next();
+                let lbl = cfg.narrow_gear.label();
+                self.ctrl.set_pota_qso_config(cfg);
+                self.set_notice(format!("Narrow Fast-QSO gear: {lbl}"), false);
+                true
+            }
+            KeyCode::Char('u') => {
+                let (outcome, seq_before) = self.run_command("/autolog undo");
+                self.show_outcome(outcome, seq_before);
+                true
+            }
+            KeyCode::Char('p') => {
+                if self.confirm_or_arm(
+                    'p',
+                    "Press [p] again within 3s to transmit OHFD30 self-spot (28s)",
+                ) {
+                    let (outcome, seq_before) = self.run_command("/spot confirm");
+                    self.show_outcome(outcome, seq_before);
+                }
                 true
             }
             _ => false,
