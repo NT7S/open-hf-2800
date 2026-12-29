@@ -1,3 +1,166 @@
+# PR #176 review — v0.7.1 Narrow Fast-QSO with Quick ACKs
+
+**Verdict: request changes.** Reviewed `NT7S/open-hf-2800` PR [#176](https://github.com/NT7S/open-hf-2800/pull/176), branch `feat/v0.7.1-pota-fast-qso`, head `8093735ca8ded214fa16cfaf2626ec25187769c1`. Base / merge-base is `8475c1e1054052b7c417ac63f9f2a2d4850adb2d` (`main`). Diff: 18 files, +4552/−112. Review only: `main` and the feature branch were not modified, and the PR was not merged.
+
+Two P1 defects remain: Abort / `DGRAM_CANCEL` leave Fast-QSO stuck in `WaitingAck`, and default Casual Rapid QSO unicast turns transmit CBOR that a v0.7.0 peer displays as garbage.
+
+## CI on `8093735`
+
+Checks API, times in PT:
+
+- Linux Native Rust Tests, Clippy, Interop & Resource Budgets: success, 9:55 AM PT
+- Linux ARM64 (NEON) Rust Tests & Clippy: success, 9:50 AM PT
+- Python L2, TNC, KISS & Compliance Tests: success, 9:55 AM PT
+- Build & Smoke-Test Linux ARM64: success, 9:56 AM PT
+- Build & Smoke-Test Linux x86_64: success, 9:57 AM PT
+- Build & Smoke-Test Arch Linux x86_64: success, 9:57 AM PT
+- Build & Smoke-Test Windows x64: success, 10:05 AM PT
+- Build & Smoke-Test macOS ARM64: **cancelled**, 10:01 AM PT
+- Publish Multi-Platform GitHub Release: skipped
+
+Local review-run results on the review VM, rustc 1.100.1: `ohf-app` 196 passed; `ohf-l2` lib 115 passed, including `two_station_narrow_pota_2turn_quick_ack_with_rv3_rescue_and_cbor_qso`; `ohf-proto` passed; `ohf-tui` 37 passed, 1 ignored; `ohf-gui` 33 passed when skipping `ohfd_directory_link_button_opens_ohfd_org_on_click`. Local failures that look like VM timing, and that CI did not reproduce: `l2_engine_tests` 8 connect/timing fails; `ohf-modemd` 5 timing fails (`pota_self_spot_schema5_and_schema0_payloads_parse_cleanly` passed); several Python connect/timing suites failed. Those local failures are not treated as proven PR regressions.
+
+## P1
+
+### P1-1. Abort / DGRAM_CANCEL leave Fast-QSO stuck in WaitingAck
+
+- `native/crates/ohf-modemd/src/api_srv.rs:480-483` — `ABORT` calls `engine.abort()`.
+- `native/crates/ohf-modemd/src/api_srv.rs:607-609` — `DGRAM_CANCEL` calls `cancel_pending_dgrams()`.
+- `native/crates/ohf-l2/src/engine.rs:3994-4021` — `abort()` clears `pending_ack_dgrams` and does not emit `on_dgram_ack`.
+- `native/crates/ohf-l2/src/engine.rs:4762-4787` — `cancel_pending_dgrams` drains pending ACK seqs and does not emit `ok: false`. Queued items are dropped as `canceled`; an already-sent ACK-REQ seq is only removed from the pending map.
+- `native/crates/ohf-l2/src/engine.rs:5122-5209` — `cancel_pending_tx` likewise removes the pending ACK and does not emit `ok: false`.
+- `native/crates/ohf-l2/src/engine.rs:7102-7138` — `clear_tx_queue_reason` *does* emit `DgramAckInfo { ok: false }`. Modemd `ABORT` does not call this path.
+- `native/crates/ohf-app/src/state.rs:3218-3292` — reconcile treats the last `tx_history` row `sent`/`done` plus `ack_requested` as `WaitingAck`. Intermediate `queued`/`waiting`/`sending` are non-terminal.
+- `native/crates/ohf-app/src/state.rs:4369-4387` — `abort_link` sends `Abort` and does not locally fail `pota_qso.active`.
+- `modem/open_hf_l2/link_engine.py:995-1018` and `:1835-1850` — Python `abort` and `cancel_pending_dgrams` clear `_pending_ack_dgrams` with no `ok: False` event.
+
+Reproduction: enable Quick-ACK, send a unicast Fast-QSO EXCH, wait until the pill is Waiting ACK, then Abort or `DGRAM_CANCEL`. The armed retry is dropped. No terminal `DGRAM_ACK ok:false` arrives. The last history row stays `sent`, and the next status reconcile sets `WaitingAck` again. Auto-log correctly does not fire, but the operator cannot see that the turn was aborted.
+
+The unit test at `native/crates/ohf-l2/src/engine.rs:21888-21908` only asserts that `cancel_pending_tx` empties `pending_ack_dgrams`.
+
+Fix: on `abort()`, `cancel_pending_dgrams()`, and `cancel_pending_tx()`, emit the same terminal `DgramAckInfo { ok: false }` that `clear_tx_queue_reason` emits, and record a terminal history row. Mirror that in the Python engine. Have `abort_link` locally move an in-progress Fast-QSO to `Failed`. Add a regression that Abort during `WaitingAck` yields `Failed` or `NoAck`.
+
+### P1-2. Default Casual Rapid QSO unicast TX is CBOR
+
+- `native/crates/ohf-app/src/pota_qso.rs:219-234` — `use_cbor_qso` defaults true; mode defaults Casual; `quick_ack_enabled` defaults true.
+- `native/crates/ohf-app/src/state.rs:4726-4748` — CQ stays UTF-8 in Casual (`use_cbor_qso && mode != Casual`).
+- `native/crates/ohf-app/src/state.rs:4942-4974` — unicast turns use CBOR whenever `use_cbor_qso` is true, including Casual.
+- `native/crates/ohf-gui/src/ui.rs:2390-2421` — Casual Reply / EXCH (ACK) calls `send_fast_qso_turn`.
+- `native/crates/ohf-tui/src/commands.rs:2166-2180` — `/work` always calls `send_fast_qso_turn`.
+- On `main`, GUI Rapid Reply / RRR 73 used `send_dgram(..., StreamId::Qso)` with UTF-8 text, and `DgramRx` displayed `from_utf8_lossy`.
+
+Reproduction: leave Field mode at default Casual. Enter a callsign and click EXCH (ACK) or Reply. The `StreamId::Qso` payload is a CBOR map. A v0.7.0 station decodes it with UTF-8 lossy and shows replacement characters. v0.7.1 RX decodes CBOR, so new-to-new works. Casual CQ remains UTF-8, so the break is asymmetric.
+
+Fix: keep Casual unicast TX on UTF-8 unless the operator explicitly enables CBOR. Use CBOR by default only in POTA/SOTA/Contest, matching the CQ branch. Add a regression that default Casual EXCH bytes are valid UTF-8.
+
+## P2
+
+### P2-1. Undo can lose to the async ADIF flush
+
+- `native/crates/ohf-app/src/state.rs:3982-4004` — `on_event` takes `pending_auto_logs` under the lock, then calls `append_adif` outside the lock.
+- `native/crates/ohf-app/src/state.rs:5311-5348` — Undo removes the entry from `pending_auto_logs` only if it is still there. Otherwise it calls `remove_adif_record`.
+- The existing Undo test covers the still-pending case only.
+
+Reproduction: auto-log a QSO. After `on_event` has taken the pending entry and before `append_adif` finishes, click Undo. `was_pending` is false. `remove_adif_record` finds nothing on disk. The append then writes the undone QSO. Session log and disk diverge.
+
+Fix: hold the ADIF lock across take-pending plus append, or keep a flushing set that Undo tombstones. After Undo, re-check disk. Add a test that delays `append_adif` and undoes during the delay.
+
+### P2-2. GUI Spot and TUI `/spot` key a long OHFD30 burst with no confirmation
+
+- `native/crates/ohf-gui/src/ui.rs:2220-2228` — one click calls `send_pota_ohfd_self_spot`.
+- `native/crates/ohf-tui/src/commands.rs:2229-2234` — `/spot` transmits immediately.
+- `native/crates/ohf-tui/src/app.rs:1239-1247` — hotkey `p` requires a second press and says the burst is 28s.
+
+Reproduction: in POTA/SOTA/Contest, click Spot (OHFD30) or type `/spot`. TX starts immediately. TUI `p` is confirmed; the slash command and GUI button are not.
+
+Fix: require the same confirm pattern used for TUI `p`.
+
+### P2-3. Pileup insert/remove uses the exact call; next-caller matching uses the base call
+
+- `native/crates/ohf-app/src/pota_qso.rs:866-883` — `upsert_pileup` / `remove_from_pileup` compare the full call.
+- `native/crates/ohf-app/src/pota_qso.rs:885-893` — `next_pileup_excluding` uses `same_base_callsign`.
+
+Reproduction: hear `K7POTA` and `K7POTA-1`. Both occupy pileup slots. Work and log `K7POTA`. `remove_from_pileup("K7POTA")` leaves `K7POTA-1`. Dupe logic treats them as the same station, so the leftover SSID row can be skipped or re-worked.
+
+Fix: key pileup upsert/remove on the base call, and keep the latest full call for TX.
+
+### P2-4. Python engine never emits terminal ok:false on abort/cancel
+
+- `modem/open_hf_l2/link_engine.py:995-1018` and `:1835-1850`.
+- The PR Python diff only changes default retry timeouts.
+
+Reproduction: on the Python daemon, send an ACK-REQ datagram, then `ABORT` or `DGRAM_CANCEL` after TX. No `DGRAM_ACK ok:false` is produced. A UI that keys Fast-QSO state off `DgramAck.ok` stalls the same way as P1-1.
+
+Fix: emit the same cancel ACK events the QSY/mode path already emits, and add a Python test.
+
+### P2-5. Schema 5 self-spot drops SOTA slash refs and non-TOP12 POTA refs
+
+- `native/crates/ohf-app/src/pota_qso.rs:656-668` — if Schema 5 cannot encode the ref, activity becomes `OHF500-S{n}` or `OHF2800`.
+- `native/crates/ohf-app/src/pota_qso.rs:713-741` — supported refs are CQ, OHF500 slots, `SOTA#n`, `WWFF-n`, `POTA-n`, and `US`/`K`/TOP12 `PREFIX-n`. `W7O/WV-001` and `VE-0123` are rejected.
+- Schema 0 fallback is used when the frequency is off-grid, not when the activity is unencodable.
+
+Reproduction: set My Ref to `W7O/WV-001` or `VE-0123` and click Spot. A Schema 5 payload still goes out, but listeners never see the summit or park id.
+
+Fix: if the operator ref is non-empty and Schema 5 cannot encode it, send a Schema 0 beacon with the ref in text, or refuse Spot with a notice. Add tests for those two refs.
+
+### P2-6. Activation badge counts every QSO today when My Ref is empty
+
+- `native/crates/ohf-app/src/pota_qso.rs:952-967` — the ref filter applies only when `my_ref` is non-empty.
+
+Reproduction: set mode POTA, role Activator, leave My Ref blank, log 10 QSOs. The badge can show the activation target even though no park was configured.
+
+Fix: if Activator and My Ref is empty, report 0 toward the target, or hide the badge, until a ref is set.
+
+### P2-7. TUI manual log omits their SIG / SIG_INFO
+
+- `native/crates/ohf-tui/src/app.rs:1160-1170` and `native/crates/ohf-tui/src/commands.rs:2006-2016` build a `QsoLogEntry` without `sig` / `sig_info`.
+- `native/crates/ohf-app/src/state.rs:6270-6277` — `log_qso` fills MY_SIG from config, not their SIG.
+- `native/crates/ohf-gui/src/ui.rs:2474-2505` — GUI Log ADIF fills their SIG from the Ref field.
+
+Reproduction: POTA activator, hunter sent `US-5678`. TUI `l` or `/log K7HUNT` writes MY_SIG from config and leaves SIG/SIG_INFO empty. GUI Log on the same contact records the hunter park.
+
+Fix: on TUI manual log, copy `sig` / `sig_info` from the heard Fast-QSO context.
+
+## P3
+
+### P3-1. Every ok:false notice says Chase RV3 retries
+
+`native/crates/ohf-app/src/state.rs:3420-3425`. QSY, mode change, and queue eviction all surface as `ok: false`, and the notice always claims Chase RV3 exhaustion. Use a reason, or a generic canceled/failed string.
+
+### P3-2. Queue is advertised as 4-slot but stores 32
+
+`native/crates/ohf-app/src/pota_qso.rs` sets `MAX_PILEUP_QUEUE = 32`. `native/crates/ohf-gui/src/ui.rs:2579` titles the list `4-Slot Pileup Queue (n)`. A pileup of 8 shows `(8)` under a 4-slot title.
+
+### P3-3. TUI 80×24 test does not assert the Field/POTA strip
+
+The 80×24 render test checks that the callsign is present. It does not seed POTA mode and assert that Ref, the ACK pill, and the activation count remain visible.
+
+### P3-4. Default Quick-ACK on Casual changes airtime versus v0.7.0
+
+`native/crates/ohf-app/src/pota_qso.rs:231` defaults `quick_ack_enabled` to true. Casual EXCH now requests ACK and Chase retries. v0.7.0 already SACKs ACK-REQ, so L2 interop holds, but Casual operators get reverse bursts they did not opt into. Default Quick-ACK on only in Field modes, or show the Casual default in the Rapid QSO strip.
+
+## What held
+
+- Optional `DgramTx.max_retries` / `retry_timeout_sec`, and `DgramAck.ok` defaulting true for older daemons.
+- Chase timeouts: G0/N0 12.5 s, other narrow 9.5 s, wide 6.0 s, matched in Rust, Python, and the app helper.
+- `clear_tx_queue_reason` and QSY/mode stale-ACK cancel emit `ok: false` in Rust.
+- Non-terminal `tx_history` does not false-fail Fast-QSO. Early-ACK replay and SSID ACK match via base call are covered by unit tests. Follow-up RR73 does not duplicate auto-log.
+- `effective_rf_freq_hz` rejects dial/manual below 100 kHz. ADIF omits empty SIG fields. `ADIF_IO_LOCK` serializes append and remove; the pending-Undo unit test passed.
+- POTA unique key is `(base_call, band, submode)`; SOTA unique key is `base_call`.
+- CBOR `QsoMessage` keys and stages match the Rust and Python QSO codecs. RX falls back to UTF-8. Narrow Auto slot-follow and manual gear override are honored.
+- Schema 5 self-spot uses integer `freq_hz`. US/K/CA self-spot parse is covered. TUI `p` Spot is 2-press confirmed.
+
+## Could not verify
+
+- Live RF Quick-ACK, Chase RV3 rescue, or OHFD30 self-spot decode on a real radio.
+- Interactive GUI Rapid QSO, pileup click-to-work, and 80×24 visual clipping.
+- Windows ADIF rename fallback.
+- macOS ARM64 smoke, because that check was cancelled.
+- Mixed v0.7.0 and v0.7.1 on-air Casual CBOR interop. The UTF-8 break is from the `main` Rapid QSO path and the new Casual TX branch, not from a two-version RF test.
+- Abort-during-WaitingAck on a live daemon. The stall is from the engine and reconcile paths above; no dedicated automated test exists.
+
+---
+
 # Notes for Gemini — v0.5.0 native core (`ohf-phy` M1, `ohf-l2` M2, `ohf-rig`/`ohf-modemd` M3, packaging M4, link quality, GUI coaching)
 
 Last updated 2026-12-15, merging PRs #68, #73, #74, and #75 for `v0.5.2-beta.4`.
