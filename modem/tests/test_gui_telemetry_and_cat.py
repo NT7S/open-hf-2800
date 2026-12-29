@@ -411,7 +411,10 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
         def write(self, data: bytes) -> int:
             self.writes.append(bytes(data))
             if data == b"FA;":
-                self.rx_buf.extend(b"FA00014074000;")
+                # Simulate real Kenwood TS-590S/SG CP2102 behavior on COM4: CAT replies are
+                # withheld when RTS is pulled low.
+                if self.port != "COM4_TS590" or self.rts:
+                    self.rx_buf.extend(b"FA00014074000;")
             return len(data)
 
         def flush(self) -> None:
@@ -443,10 +446,13 @@ def test_kenwood_cat_mock_serial_and_split_ptt() -> None:
         cat.close()
         assert ser_cat.closed is True  # type: ignore[attr-defined]
 
-        # 1b. Kenwood DATA SEND (TX1;/RX;) for TS-590S/SG/TS-890S USB audio (#171)
+        # 1b. Kenwood DATA SEND (TX1;/RX;) for TS-590S/SG/TS-890S USB audio (#171):
+        #     asserts RTS high (with DTR low) so the rig MCU answers FA; CAT polls.
         opened.clear()
-        cat_data = KenwoodCatPtt(port="COM10", baud=115200, ptt_mode="cat_data")
+        cat_data = KenwoodCatPtt(port="COM4_TS590", baud=38400, ptt_mode="cat_data")
         ser_data = opened[-1]
+        assert ser_data.rts is True and ser_data.dtr is False  # type: ignore[attr-defined]
+        assert cat_data.get_dial_freq_hz() == 14_074_000.0
         assert cat_data.set_ptt(True) is True
         assert b"TX1;" in ser_data.writes  # type: ignore[attr-defined]
         assert b"TX;" not in ser_data.writes  # type: ignore[attr-defined]

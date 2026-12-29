@@ -440,6 +440,33 @@ fn parse_beacon_caps(s: &str) -> u8 {
     caps
 }
 
+fn populate_startup_cat_fields(fields: &mut JsonMap<String, JsonValue>, cli: &Cli) {
+    match cli.ptt.trim().to_ascii_lowercase().as_str() {
+        "kenwood" => {
+            fields.insert("kenwood_baud".into(), json!(cli.kenwood_baud));
+            if let Ok(mode) = KenwoodPttMode::parse(&cli.kenwood_ptt_mode) {
+                fields.insert("kenwood_ptt_mode".into(), json!(mode.as_cli_str()));
+                fields.insert("kenwood_rts_high".into(), json!(mode.asserts_cat_rts()));
+            }
+        }
+        "civ" => {
+            fields.insert("civ_baud".into(), json!(cli.civ_baud));
+            fields.insert("civ_addr".into(), json!(cli.civ_addr.trim()));
+        }
+        "rigctld" => {
+            fields.insert("rigctld_managed".into(), json!(cli.rigctld_managed));
+            if cli.rigctld_managed {
+                fields.insert("rigctld_model".into(), json!(cli.rigctld_model));
+                fields.insert(
+                    "rigctld_serial_speed".into(),
+                    json!(cli.rigctld_serial_speed),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn build_ptt(cli: &Cli, rigctld_host: &str) -> Result<Arc<dyn PttDriver>, String> {
     match cli.ptt.trim().to_ascii_lowercase().as_str() {
         "civ" => {
@@ -1042,6 +1069,7 @@ fn main() -> ExitCode {
                 fields.insert("daemon_core".into(), json!("native-rust"));
                 fields.insert("backend".into(), json!(cli.backend));
                 fields.insert("ptt".into(), json!(cli.ptt));
+                populate_startup_cat_fields(&mut fields, &cli);
                 fields.insert(
                     "audio_in".into(),
                     json!(if !cli.audio_in.is_empty() {
@@ -2674,5 +2702,66 @@ mod tests {
         ]);
         let err = super::build_ptt(&bad, "127.0.0.1").err().expect("unknown mode must fail");
         assert!(err.contains("invalid kenwood_ptt_mode"), "{err}");
+    }
+
+    #[test]
+    fn startup_cat_fields_record_kenwood_civ_and_rigctld_settings_issue_171() {
+        use clap::Parser;
+
+        let kw = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "N1IVY",
+            "--ptt",
+            "kenwood",
+            "--kenwood-baud",
+            "38400",
+            "--kenwood-ptt-mode",
+            "cat_data",
+        ]);
+        let mut kw_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut kw_fields, &kw);
+        assert_eq!(kw_fields.get("kenwood_baud").and_then(|v| v.as_u64()), Some(38400));
+        assert_eq!(kw_fields.get("kenwood_ptt_mode").and_then(|v| v.as_str()), Some("cat_data"));
+        assert_eq!(kw_fields.get("kenwood_rts_high").and_then(|v| v.as_bool()), Some(true));
+
+        let rig = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "N1IVY",
+            "--ptt",
+            "rigctld",
+            "--rigctld-managed",
+            "--rigctld-model",
+            "2031",
+            "--rigctld-serial-speed",
+            "38400",
+        ]);
+        let mut rig_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut rig_fields, &rig);
+        assert_eq!(rig_fields.get("rigctld_managed").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(rig_fields.get("rigctld_model").and_then(|v| v.as_u64()), Some(2031));
+        assert_eq!(rig_fields.get("rigctld_serial_speed").and_then(|v| v.as_u64()), Some(38400));
+
+        let civ = super::Cli::parse_from([
+            "ohf-modemd",
+            "--callsign",
+            "NT7S",
+            "--ptt",
+            "civ",
+            "--civ-baud",
+            "19200",
+            "--civ-addr",
+            "0x94",
+        ]);
+        let mut civ_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut civ_fields, &civ);
+        assert_eq!(civ_fields.get("civ_baud").and_then(|v| v.as_u64()), Some(19200));
+        assert_eq!(civ_fields.get("civ_addr").and_then(|v| v.as_str()), Some("0x94"));
+
+        let vox = super::Cli::parse_from(["ohf-modemd", "--callsign", "NT7S", "--ptt", "vox"]);
+        let mut vox_fields = super::JsonMap::new();
+        super::populate_startup_cat_fields(&mut vox_fields, &vox);
+        assert!(vox_fields.is_empty(), "vox must not emit CAT fields: {vox_fields:?}");
     }
 }

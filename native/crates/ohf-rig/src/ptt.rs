@@ -1080,6 +1080,16 @@ fn format_serial_open_hint_inner(
 }
 
 fn open_serial_lines_low(port: &str, baud: u32, timeout_ms: u64) -> Result<Box<dyn SerialPort>, PttError> {
+    open_serial_with_lines(port, baud, timeout_ms, false, false)
+}
+
+fn open_serial_with_lines(
+    port: &str,
+    baud: u32,
+    timeout_ms: u64,
+    rts: bool,
+    dtr: bool,
+) -> Result<Box<dyn SerialPort>, PttError> {
     let mut ser = serialport::new(port, baud)
         .timeout(Duration::from_millis(timeout_ms))
         .flow_control(serialport::FlowControl::None)
@@ -1093,8 +1103,8 @@ fn open_serial_lines_low(port: &str, baud: u32, timeout_ms: u64) -> Result<Box<d
                 PttError::Serial(e)
             }
         })?;
-    let _ = ser.write_data_terminal_ready(false);
-    let _ = ser.write_request_to_send(false);
+    let _ = ser.write_data_terminal_ready(dtr);
+    let _ = ser.write_request_to_send(rts);
     Ok(ser)
 }
 
@@ -1401,6 +1411,17 @@ impl KenwoodPttMode {
             Self::Dtr => "dtr",
         }
     }
+
+    /// Whether opening the CAT serial port should assert `RTS` high (`DTR` stays low).
+    ///
+    /// Kenwood transceivers (TS-590S/SG, TS-890S, TS-480, TS-2000) wire the internal USB-UART
+    /// `RTS` line into the MCU's hardware flow-control gate and withhold `FA;` CAT replies when
+    /// `RTS` is pulled low. `CatData` (`TX1;/RX;`) is specific to Kenwood USB DATA CAT and never
+    /// uses `RTS` for PTT, so asserting `RTS = true` enables CAT replies without risking
+    /// accidental RTS-PTT keying on Elecraft/Flex rigs using `Cat` or `Rts`/`Dtr`.
+    pub const fn asserts_cat_rts(self) -> bool {
+        matches!(self, Self::CatData)
+    }
 }
 
 pub struct KenwoodCatPtt {
@@ -1417,7 +1438,7 @@ impl KenwoodCatPtt {
         ptt_mode: KenwoodPttMode,
         ptt_port: &str,
     ) -> Result<Self, PttError> {
-        let cat = open_serial_lines_low(port, baud, 80)?;
+        let cat = open_serial_with_lines(port, baud, 80, ptt_mode.asserts_cat_rts(), false)?;
         let ptt_port_trimmed = ptt_port.trim();
         let split_ptt = if matches!(ptt_mode, KenwoodPttMode::Rts | KenwoodPttMode::Dtr)
             && !ptt_port_trimmed.is_empty()
@@ -2105,6 +2126,10 @@ mod tests {
         assert!(KenwoodPttMode::parse("cat-data").is_err());
         assert!(KenwoodPttMode::parse("").is_err());
         assert!(KenwoodPttMode::parse("vox").is_err());
+        assert!(KenwoodPttMode::CatData.asserts_cat_rts());
+        assert!(!KenwoodPttMode::Cat.asserts_cat_rts());
+        assert!(!KenwoodPttMode::Rts.asserts_cat_rts());
+        assert!(!KenwoodPttMode::Dtr.asserts_cat_rts());
 
         assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, true), b"TX;");
         assert_eq!(KenwoodCatPtt::cat_ptt_bytes(KenwoodPttMode::Cat, false), b"RX;");

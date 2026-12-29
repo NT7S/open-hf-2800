@@ -3469,13 +3469,23 @@ def _is_denied_or_busy_exc(exc: BaseException) -> bool:
     return False
 
 
-def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float | None = None) -> Any:
-    """Open a pyserial port with DTR and RTS low from the start.
+def _open_serial_lines_low(
+    serial_mod: Any,
+    port: str,
+    baud: int,
+    timeout: float | None = None,
+    *,
+    rts: bool = False,
+    dtr: bool = False,
+) -> Any:
+    """Open a pyserial port with explicit initial DTR and RTS line states (both low by default).
 
     `serial.Serial(port=...)` opens at once and raises both lines until they are cleared afterwards, which keys any
     radio set to transmit on them (Icom USB SEND = DTR/RTS, Digirig, SCU-17). Setting them on an unopened port makes
     pyserial apply them as part of opening. On Linux the kernel still raises the lines for a moment at open; CivPtt
     clears them immediately, and the operator guide says to set the radio's USB SEND to OFF when using CI-V PTT.
+    Kenwood `cat_data` mode explicitly passes `rts=True, dtr=False` because Kenwood TS-590S/SG/TS-890S USB-UART
+    flow control withholds `FA;` CAT replies when RTS is held low.
     """
     ser = serial_mod.Serial()
     ser.port = port
@@ -3483,8 +3493,8 @@ def _open_serial_lines_low(serial_mod: Any, port: str, baud: int, timeout: float
     ser.timeout = timeout
     ser.rtscts = False
     ser.dsrdtr = False
-    ser.dtr = False
-    ser.rts = False
+    ser.dtr = bool(dtr)
+    ser.rts = bool(rts)
     try:
         ser.open()
     except Exception as exc:
@@ -3792,7 +3802,14 @@ class KenwoodCatPtt(BasePttDriver):
                 f"Kenwood PTT mode must be 'cat', 'cat_data', 'rts', or 'dtr', got {ptt_mode!r}"
             )
         self.ptt_port = ptt_port.strip()
-        self._ser = _open_serial_lines_low(serial, port, self.baud, timeout=0.08)
+        self._ser = _open_serial_lines_low(
+            serial,
+            port,
+            self.baud,
+            timeout=0.08,
+            rts=(self.ptt_mode == "cat_data"),
+            dtr=False,
+        )
         self._ptt_ser: Any = None
         if self.ptt_mode in ("rts", "dtr") and self.ptt_port and self.ptt_port != self.port:
             self._ptt_ser = _open_serial_lines_low(serial, self.ptt_port, 9600, timeout=0.05)
