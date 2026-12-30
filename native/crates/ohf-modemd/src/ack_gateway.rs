@@ -261,12 +261,11 @@ impl OhfdAckGateway {
                                                     &stop_bg,
                                                 );
                                             if tx_invoked {
-                                                // Enforce PA thermal cooldown after ANY RF key-up
-                                                // attempt (including aborted or failed TX) (M4).
-                                                last_tx_done = Some(Instant::now());
-                                            }
-                                            if outcome == "sent" {
-                                                sent_times.push_back(Instant::now());
+                                                // Enforce BOTH PA thermal cooldown AND hourly key-up
+                                                // budget on ANY RF key-up attempt (including aborts/failures).
+                                                let done_at = Instant::now();
+                                                last_tx_done = Some(done_at);
+                                                sent_times.push_back(done_at);
                                             }
                                             // Do not stall clean daemon shutdown behind a 12 s HTTP
                                             // call; the server-side 60 s lease expires automatically (H4).

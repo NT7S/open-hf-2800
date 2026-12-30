@@ -353,7 +353,8 @@ impl HttpPostTransport for CurlHttpPostTransport {
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
             Err(match api_err {
                 Some(msg) if !msg.trim().is_empty() => {
-                    format!("HTTP {http_code}: {}", msg.trim())
+                    let capped: String = msg.trim().chars().take(200).collect();
+                    format!("HTTP {http_code}: {capped}")
                 }
                 _ => format!("HTTP {http_code}"),
             })
