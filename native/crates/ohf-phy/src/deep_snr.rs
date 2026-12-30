@@ -3052,26 +3052,72 @@ fn decode_osd(
         }
     }
 
-    // Hard decisions & weights from TRUE channel LLRs (unbiased soft metric!)
+    // Hard decisions & weights from TRUE channel LLRs (unbiased soft metric!).
     // Compute discrepancy ONLY over the 288 dependent (non-MRIP) bits so pure noise centers
-    // sharply at 0.50 ± 0.03 instead of being diluted by the 144 forced MRIP bits!
+    // sharply at 0.50 ± 0.03 instead of being diluted by the 144 forced MRIP bits.
+    // On every CRC-valid candidate we ALSO enforce a Winsorized (3x median) Rademacher/Hoeffding
+    // dependent-bit z-score (`z_dep >= 5.0`), preserving full unclipped soft-LLR sensitivity on
+    // weak AWGN signals while preventing 5-10 strong 80m QRM/lightning spikes from collapsing
+    // `N_eff` and forging `norm_discrepancy <= 0.30`.
+    const MIN_OSD_DEP_ZSCORE: f64 = 5.0;
     let mut y_hard = [0u64; 7];
     let mut dep_mask = [0u64; 7];
     let mut abs_ch = [0.0f64; OHFD_CODE_BITS];
+    let mut dep_vals = [0.0f64; OHFD_CODE_BITS];
+    let mut dep_len = 0usize;
     let mut sum_abs_dep = 0.0f64;
     for col in 0..OHFD_CODE_BITS {
         let orig = order[col];
-        if ch_llr[orig] < 0.0 {
+        let l = ch_llr[orig];
+        if !l.is_finite() {
+            return None;
+        }
+        if l < 0.0 {
             set_bit7(&mut y_hard, orig);
         }
-        let a = ch_llr[orig].abs();
+        let a = l.abs();
         abs_ch[orig] = a;
         if is_pivot_col[col] {
             set_bit7(&mut dep_mask, orig);
+            dep_vals[dep_len] = a;
+            dep_len += 1;
             sum_abs_dep += a;
         }
     }
-    if !sum_abs_dep.is_finite() || sum_abs_dep <= 1e-9 {
+    if dep_len == 0 || !sum_abs_dep.is_finite() || sum_abs_dep <= 1e-9 {
+        return None;
+    }
+    let med_idx = dep_len / 2;
+    let (_, med_ref, _) = dep_vals[..dep_len].select_nth_unstable_by(med_idx, |a, b| a.total_cmp(b));
+    let mut dep_scale = *med_ref;
+    if dep_scale <= 1e-9 {
+        let p75_idx = (dep_len * 3) / 4;
+        let (_, p75_ref, _) =
+            dep_vals[..dep_len].select_nth_unstable_by(p75_idx, |a, b| a.total_cmp(b));
+        dep_scale = *p75_ref;
+    }
+    if !dep_scale.is_finite() || dep_scale <= 1e-9 {
+        return None;
+    }
+    let dep_cap = 3.0 * dep_scale;
+    let mut w_dep = [0.0f64; OHFD_CODE_BITS];
+    let mut sum_w_dep = 0.0f64;
+    let mut sum_w2_dep = 0.0f64;
+    for col in 0..OHFD_CODE_BITS {
+        if is_pivot_col[col] {
+            let orig = order[col];
+            let w = abs_ch[orig].min(dep_cap);
+            w_dep[orig] = w;
+            sum_w_dep += w;
+            sum_w2_dep += w * w;
+        }
+    }
+    let l2_w_dep = sum_w2_dep.sqrt();
+    if !sum_w_dep.is_finite() || !l2_w_dep.is_finite() || sum_w_dep <= 1e-9 || l2_w_dep <= 1e-9 {
+        return None;
+    }
+    let max_d_zdep = 0.5 * (sum_w_dep - MIN_OSD_DEP_ZSCORE * l2_w_dep);
+    if max_d_zdep < 0.0 {
         return None;
     }
     let max_discrep = max_norm_discrepancy * sum_abs_dep;
@@ -3103,6 +3149,25 @@ fn decode_osd(
         Some(d)
     };
 
+    // Helper: verify Winsorized Rademacher dependent-bit z-score `z_dep >= MIN_OSD_DEP_ZSCORE`
+    // (called only on CRC-24Q-passing candidates; zero inner-loop overhead and immune to QRM spikes).
+    let passes_winsorized_zdep = |cw: &[u64; 7]| -> bool {
+        let mut d_w = 0.0f64;
+        for w in 0..7 {
+            let mut diff = (cw[w] ^ y_hard[w]) & dep_mask[w];
+            let base = w * 64;
+            while diff != 0 {
+                let tz = diff.trailing_zeros() as usize;
+                d_w += w_dep[base + tz];
+                if d_w > max_d_zdep {
+                    return false;
+                }
+                diff &= diff - 1;
+            }
+        }
+        true
+    };
+
     let mut best: Option<(OhfdFrame, u8, f64)> = None;
     let mut best_d = max_discrep;
 
@@ -3113,6 +3178,9 @@ fn decode_osd(
                 *b = u8::from(get_bit7(cw, i));
             }
             if let Some(frame) = validate_codeword_frame(&bits) {
+                if !passes_winsorized_zdep(cw) {
+                    return None;
+                }
                 let norm = d / sum_abs_dep;
                 best_d = d;
                 best = Some((frame, ord, norm));
@@ -5732,6 +5800,84 @@ mod tests {
         assert!(
             verify_data_symbols_zscore(&frame, OhfdTier::Ohfd30, &nan_corrs, 6.0).is_none(),
             "NaN correlation must immediately reject candidate"
+        );
+    }
+
+    #[test]
+    fn osd_winsorized_dep_zscore_blocks_qrm_spike_forgery_and_non_finite_llrs() {
+        // Build a valid CRC-24Q + LDPC codeword for a dummy frame (`RGT9IW5P`-style ghost forgery test).
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(10),
+            seq: 1,
+            payload: OhfdPayload::Beacon {
+                caps: 0,
+                tag: "SPIKE".to_owned(),
+            },
+        };
+        let info = pack_ohfd_frame(&frame).unwrap();
+        let msg = append_ohfd_crc24(&info);
+        let cw_bytes = encode_ohfd_ldpc(&msg);
+        let mut cw_bits = [0u8; OHFD_CODE_BITS];
+        for i in 0..OHFD_CODE_BITS {
+            cw_bits[i] = (cw_bytes[i / 8] >> (7 - (i % 8))) & 1;
+        }
+        let bit_sign = |b: u8| if b == 0 { 1.0 } else { -1.0 };
+
+        // Construct an adversarial QRM-spiked channel LLR vector:
+        // - Bits 0..144 (the systematic information bits, full-rank MRIPs) match `cw_bits` at |LLR|=25.0
+        //   so they are strictly the 144 MRIPs and Order-0 generates `cw_bits`.
+        // - 8 dependent bits (144..152) are blasted by QRM/lightning spikes at |LLR|=20.0 that happen to
+        //   agree with `cw_bits` (a 1-in-256 coincidence under unbounded weights).
+        // - The remaining 280 dependent bits (152..432) are pure random noise (~50% wrong sign, |LLR| ≈ 0.25).
+        // With old unbounded `norm_discrepancy`, `sum_abs_dep ≈ 230` and `d ≈ 35`, so `norm ≈ 0.15 <= 0.30`
+        // would falsely ACCEPT this ghost! With Winsorized `w_dep` + `z_dep >= 5.0`, it MUST be rejected.
+        let mut seed = 0x80B0_F046_u64;
+        let mut next_u = || -> f64 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (((seed >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let mut spiked_llr = [0.0f64; OHFD_CODE_BITS];
+        for i in 0..144 {
+            spiked_llr[i] = 25.0 * bit_sign(cw_bits[i]);
+        }
+        for i in 144..152 {
+            spiked_llr[i] = 20.0 * bit_sign(cw_bits[i]);
+        }
+        for i in 152..OHFD_CODE_BITS {
+            let mag = 0.15 + 0.20 * next_u();
+            let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+            spiked_llr[i] = mag * s * bit_sign(cw_bits[i]);
+        }
+        assert!(
+            decode_osd(&spiked_llr, &spiked_llr, 3, 0.30).is_none(),
+            "8 QRM spikes on dependent bits must NEVER collapse norm_discrepancy and forge an OSD decode"
+        );
+
+        // Non-finite LLR must also be rejected immediately.
+        let mut nan_llr = [2.0f64; OHFD_CODE_BITS];
+        for i in 0..OHFD_CODE_BITS {
+            nan_llr[i] = 2.0 * bit_sign(cw_bits[i]);
+        }
+        nan_llr[200] = f64::NAN;
+        assert!(decode_osd(&nan_llr, &nan_llr, 3, 0.30).is_none());
+
+        // Legitimate noisy codeword (~85% dependent-bit accuracy, ~15% flipped) MUST still decode!
+        let mut legit_llr = [0.0f64; OHFD_CODE_BITS];
+        for i in 0..OHFD_CODE_BITS {
+            let mag = if i < 144 { 3.0 } else { 1.0 + next_u() };
+            let flip = i >= 144 && (i % 7 == 0);
+            let s = if flip { -1.0 } else { 1.0 };
+            legit_llr[i] = mag * s * bit_sign(cw_bits[i]);
+        }
+        let dec = decode_osd(&legit_llr, &legit_llr, 3, 0.30);
+        assert!(
+            dec.is_some_and(|(f, _, _)| f.callsign == "NT7S"),
+            "legitimate weak codeword with ~14% dependent-bit errors must still pass Winsorized z_dep"
         );
     }
 
