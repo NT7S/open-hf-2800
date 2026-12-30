@@ -74,62 +74,24 @@ fn host_api_label(host: &Host) -> String {
     }
 }
 
-/// Enumerate all available input & output audio devices with stable `"<name>, <host API>"` IDs.
-pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>), AudioError> {
-    let host = cpal::default_host();
-    let api = host_api_label(&host);
+struct RawProbedDevice {
+    index: u32,
+    name: String,
+    hostapi: String,
+    in_sr: Option<u32>,
+    out_sr: Option<u32>,
+    default_in: bool,
+    default_out: bool,
+}
 
-    let default_in_name = host.default_input_device().and_then(|d| d.name().ok());
-    let default_out_name = host.default_output_device().and_then(|d| d.name().ok());
-
-    struct RawDev {
-        index: u32,
-        name: String,
-        hostapi: String,
-        is_in: bool,
-        is_out: bool,
-        default_in: bool,
-        default_out: bool,
-        default_sr: u32,
-    }
-
-    let mut raw: Vec<RawDev> = Vec::new();
-    let devices = host
-        .devices()
-        .map_err(|e| AudioError::Host(e.to_string()))?;
-    for (idx, dev) in devices.enumerate() {
-        let name = dev.name().unwrap_or_else(|_| format!("dev-{idx}"));
-        let in_cfg = dev.default_input_config().ok();
-        let out_cfg = dev.default_output_config().ok();
-        let is_in = in_cfg.is_some();
-        let is_out = out_cfg.is_some();
-        if !is_in && !is_out {
-            continue;
-        }
-        let default_sr = in_cfg
-            .as_ref()
-            .map(|c| c.sample_rate().0)
-            .or_else(|| out_cfg.as_ref().map(|c| c.sample_rate().0))
-            .unwrap_or(AUDIO_FS_HZ);
-        let default_in = is_in && default_in_name.as_deref() == Some(name.as_str());
-        let default_out = is_out && default_out_name.as_deref() == Some(name.as_str());
-        raw.push(RawDev {
-            index: idx as u32,
-            name,
-            hostapi: api.clone(),
-            is_in,
-            is_out,
-            default_in,
-            default_out,
-            default_sr,
-        });
-    }
-
+fn build_device_lists_from_raw(
+    raw: Vec<RawProbedDevice>,
+) -> (Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>) {
     let make_ids = |is_input: bool| -> BTreeMap<u32, String> {
         let mut cands: Vec<(u32, String)> = Vec::new();
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
         for d in &raw {
-            if (is_input && !d.is_in) || (!is_input && !d.is_out) {
+            if (is_input && d.in_sr.is_none()) || (!is_input && d.out_sr.is_none()) {
                 continue;
             }
             let cand = if d.hostapi.is_empty() {
@@ -158,27 +120,66 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
     for d in raw {
-        if let Some(id) = in_ids.get(&d.index) {
+        if let (Some(id), Some(sr)) = (in_ids.get(&d.index), d.in_sr) {
             inputs.push(AudioDeviceInfo {
                 id: id.clone(),
                 name: d.name.clone(),
                 is_default: d.default_in,
-                sample_rates: vec![d.default_sr],
+                sample_rates: vec![sr],
                 hostapi: (!d.hostapi.is_empty()).then(|| d.hostapi.clone()),
                 index: Some(d.index),
             });
         }
-        if let Some(id) = out_ids.get(&d.index) {
+        if let (Some(id), Some(sr)) = (out_ids.get(&d.index), d.out_sr) {
             outputs.push(AudioDeviceInfo {
                 id: id.clone(),
                 name: d.name.clone(),
                 is_default: d.default_out,
-                sample_rates: vec![d.default_sr],
+                sample_rates: vec![sr],
                 hostapi: (!d.hostapi.is_empty()).then(|| d.hostapi.clone()),
                 index: Some(d.index),
             });
         }
     }
+    (inputs, outputs)
+}
+
+/// Enumerate all available input & output audio devices with stable `"<name>, <host API>"` IDs.
+pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInfo>), AudioError> {
+    let host = cpal::default_host();
+    let api = host_api_label(&host);
+
+    let default_in_name = host.default_input_device().and_then(|d| d.name().ok());
+    let default_out_name = host.default_output_device().and_then(|d| d.name().ok());
+
+    let mut raw: Vec<RawProbedDevice> = Vec::new();
+    let devices = host
+        .devices()
+        .map_err(|e| AudioError::Host(e.to_string()))?;
+    for (idx, dev) in devices.enumerate() {
+        let name = dev.name().unwrap_or_else(|_| format!("dev-{idx}"));
+        let in_sr = probe_device_direction_sr(&dev, true);
+        let out_sr = probe_device_direction_sr(&dev, false);
+        if in_sr.is_none() && out_sr.is_none() {
+            continue;
+        }
+        let default_in = in_sr.is_some() && default_in_name.as_deref() == Some(name.as_str());
+        let default_out = out_sr.is_some() && default_out_name.as_deref() == Some(name.as_str());
+        raw.push(RawProbedDevice {
+            index: idx as u32,
+            name,
+            hostapi: api.clone(),
+            in_sr,
+            out_sr,
+            default_in,
+            default_out,
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    let (mut inputs, mut outputs) = build_device_lists_from_raw(raw);
+    #[cfg(not(target_os = "linux"))]
+    let (inputs, outputs) = build_device_lists_from_raw(raw);
 
     #[cfg(target_os = "linux")]
     {
@@ -270,64 +271,187 @@ fn resolve_device(host: &Host, selector: Option<&str>, is_input: bool) -> Result
         .map_err(|e| AudioError::Host(e.to_string()))?
         .enumerate()
         .filter_map(|(idx, d)| {
-            let ok = if is_input {
-                d.default_input_config().is_ok()
-            } else {
-                d.default_output_config().is_ok()
-            };
-            if !ok {
-                return None;
-            }
+            probe_device_direction_sr(&d, is_input)?;
             let name = d.name().unwrap_or_else(|_| format!("dev-{idx}"));
             Some((idx, d, name))
         })
         .collect();
 
-    // 1. Exact `"<name>, <host API>"` match
-    for (_, dev, name) in &all {
+    resolve_device_from_list(&all, &api, query)
+}
+
+/// Pure candidate matching used by `resolve_device`:
+/// 1. Exact `"<name>, <host API>"` or bare `<name>` match.
+/// 2. Exact match after stripping trailing `", <host API>"` (PortAudio / cross-API settings).
+/// 3. Exact numeric device index (BEFORE substring matching, so `"2"` matches index `2` rather
+///    than accidentally substring-matching `"BlackHole 2ch"` or `"(hw:2,0)"`).
+/// 4. Case-insensitive word-by-word match against `"<name>, <host API>"` (matches GUI/TUI
+///    `audio_select::substring_matches`, so typing single-spaced `"USB Audio CODEC"` matches
+///    macOS/BurrBrown double-spaced `"USB AUDIO  CODEC"`).
+fn match_device_candidate(all: &[(usize, String)], api: &str, query: &str) -> Option<usize> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+
+    // 1. Exact `"<name>, <host API>"` or bare `<name>` match
+    for (pos, (_, name)) in all.iter().enumerate() {
         let full = if api.is_empty() {
             name.clone()
         } else {
             format!("{name}, {api}")
         };
         if full == query || name == query {
-            return Ok(dev.clone());
+            return Some(pos);
         }
     }
 
     // 2. Strip trailing `", <host API>"` if saved from PortAudio/another API name
     let query_name = query
         .rsplit_once(", ")
-        .map(|(n, _)| n)
+        .map(|(n, _)| n.trim())
         .unwrap_or(query);
-    for (_, dev, name) in &all {
+    for (pos, (_, name)) in all.iter().enumerate() {
         if name == query_name {
-            return Ok(dev.clone());
+            return Some(pos);
         }
     }
 
-    // 3. Case-insensitive substring match
-    let q_low = query_name.to_ascii_lowercase();
-    for (_, dev, name) in &all {
-        if name.to_ascii_lowercase().contains(&q_low) {
-            return Ok(dev.clone());
-        }
-    }
-
-    // 4. Numeric index fallback
+    // 3. Exact numeric index match (before substring search so `"2"` never hits `"BlackHole 2ch"`)
     if let Ok(req_idx) = query.parse::<usize>() {
-        for (idx, dev, _) in &all {
+        for (pos, (idx, _)) in all.iter().enumerate() {
             if *idx == req_idx {
-                return Ok(dev.clone());
+                return Some(pos);
+            }
+        }
+        return None;
+    }
+
+    // 4. Case-insensitive all-words match against `"<name>, <host API>"`
+    let words: Vec<String> = query_name
+        .split_whitespace()
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if !words.is_empty() {
+        for (pos, (_, name)) in all.iter().enumerate() {
+            let haystack = if api.is_empty() {
+                name.to_ascii_lowercase()
+            } else {
+                format!("{name}, {api}").to_ascii_lowercase()
+            };
+            if words.iter().all(|w| haystack.contains(w.as_str())) {
+                return Some(pos);
             }
         }
     }
 
-    Err(AudioError::DeviceNotFound(query.to_owned()))
+    None
+}
+
+fn resolve_device_from_list(
+    all: &[(usize, Device, String)],
+    api: &str,
+    query: &str,
+) -> Result<Device, AudioError> {
+    let entries: Vec<(usize, String)> = all.iter().map(|(i, _, n)| (*i, n.clone())).collect();
+    match_device_candidate(&entries, api, query)
+        .map(|pos| all[pos].1.clone())
+        .ok_or_else(|| AudioError::DeviceNotFound(query.to_owned()))
+}
+
+fn is_usable_sample_format(fmt: SampleFormat) -> bool {
+    matches!(fmt, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16)
+}
+
+fn pick_best_from_ranges(
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> Option<(StreamConfig, SampleFormat)> {
+    let target_sr = SampleRate(AUDIO_FS_HZ);
+    let mut chosen: Option<(StreamConfig, SampleFormat, i32)> = None;
+    for r in ranges {
+        let min_sr = r.min_sample_rate();
+        let max_sr = r.max_sample_rate();
+        let ch = r.channels();
+        if ch == 0 || min_sr > max_sr || max_sr.0 == 0 {
+            continue;
+        }
+        let fmt = r.sample_format();
+        if !is_usable_sample_format(fmt) {
+            continue;
+        }
+        // Clamp target 48 kHz into [min_sr, max_sr] so 96..=192 kHz selects 96 kHz (not 192 kHz).
+        let sr = target_sr.clamp(min_sr, max_sr);
+        let mut score = match sr.0 {
+            AUDIO_FS_HZ => 1000,
+            44_100 | 96_000 => 600,
+            32_000.. => 400,
+            16_000.. => 200,
+            _ => 0,
+        };
+        if fmt == SampleFormat::F32 {
+            score += 200;
+        } else if fmt == SampleFormat::I16 {
+            score += 100;
+        }
+        if ch == 1 {
+            score += 50;
+        } else if ch == 2 {
+            score += 30;
+        }
+        let cfg = r.with_sample_rate(sr).config();
+        if chosen.as_ref().is_none_or(|c| score > c.2) {
+            chosen = Some((cfg, fmt, score));
+        }
+    }
+    chosen.map(|(cfg, fmt, _)| (cfg, fmt))
+}
+
+/// Probe whether `device` supports usable audio I/O in the requested direction and return its
+/// nominal sample rate. Falls back to `supported_{input,output}_configs()` when
+/// `default_{input,output}_config()` reports an unsupported hardware format (e.g. 24-bit
+/// USB interfaces on macOS CoreAudio, where `cpal` returns `StreamTypeNotSupported` from
+/// `default_config` even though `supported_configs` exposes `F32`), without doubling failed
+/// `snd_pcm_open` probes on Linux ALSA or retrying unavailable/disconnected devices.
+fn probe_device_direction_sr(device: &Device, is_input: bool) -> Option<u32> {
+    let default_res = if is_input {
+        device.default_input_config()
+    } else {
+        device.default_output_config()
+    };
+    match default_res {
+        Ok(cfg) if is_usable_sample_format(cfg.sample_format()) => {
+            return Some(cfg.sample_rate().0);
+        }
+        Err(cpal::DefaultStreamConfigError::DeviceNotAvailable) => {
+            return None;
+        }
+        #[cfg(not(target_os = "macos"))]
+        Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported) => {
+            return None;
+        }
+        #[cfg(target_os = "macos")]
+        Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported) => {}
+        Ok(_) | Err(cpal::DefaultStreamConfigError::BackendSpecific { .. }) => {}
+    }
+    let supported = if is_input {
+        device.supported_input_configs().ok().and_then(pick_best_from_ranges)
+    } else {
+        device.supported_output_configs().ok().and_then(pick_best_from_ranges)
+    };
+    supported.map(|(cfg, _)| cfg.sample_rate.0)
 }
 
 /// Select the best supported stream config: prefer 48 kHz, mono (or lowest channel count), F32.
 fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, SampleFormat), AudioError> {
+    let supported = if is_input {
+        device.supported_input_configs().ok().and_then(pick_best_from_ranges)
+    } else {
+        device.supported_output_configs().ok().and_then(pick_best_from_ranges)
+    };
+    if let Some((cfg, fmt)) = supported {
+        return Ok((cfg, fmt));
+    }
+
     let default_cfg = if is_input {
         device.default_input_config()
     } else {
@@ -335,56 +459,12 @@ fn pick_stream_config(device: &Device, is_input: bool) -> Result<(StreamConfig, 
     }
     .map_err(|e| AudioError::Config(e.to_string()))?;
 
-    let target_sr = SampleRate(AUDIO_FS_HZ);
-    let mut best: Option<(StreamConfig, SampleFormat, i32)> = None;
-
-    let try_ranges = |ranges: Vec<cpal::SupportedStreamConfigRange>| {
-        let mut chosen: Option<(StreamConfig, SampleFormat, i32)> = None;
-        for r in ranges {
-            let sr = if r.min_sample_rate() <= target_sr && target_sr <= r.max_sample_rate() {
-                target_sr
-            } else {
-                r.max_sample_rate()
-            };
-            let fmt = r.sample_format();
-            if !matches!(fmt, SampleFormat::F32 | SampleFormat::I16 | SampleFormat::U16) {
-                continue;
-            }
-            let ch = r.channels();
-            let mut score = 0i32;
-            if sr.0 == AUDIO_FS_HZ {
-                score += 1000;
-            }
-            if fmt == SampleFormat::F32 {
-                score += 200;
-            } else if fmt == SampleFormat::I16 {
-                score += 100;
-            }
-            if ch == 1 {
-                score += 50;
-            } else if ch == 2 {
-                score += 30;
-            }
-            let cfg = r.with_sample_rate(sr).config();
-            if chosen.as_ref().is_none_or(|c| score > c.2) {
-                chosen = Some((cfg, fmt, score));
-            }
-        }
-        chosen
-    };
-
-    if is_input {
-        if let Ok(ranges) = device.supported_input_configs() {
-            best = try_ranges(ranges.collect());
-        }
-    } else if let Ok(ranges) = device.supported_output_configs() {
-        best = try_ranges(ranges.collect());
-    }
-
-    if let Some((cfg, fmt, _)) = best {
-        return Ok((cfg, fmt));
-    }
     let fmt = default_cfg.sample_format();
+    if !is_usable_sample_format(fmt) {
+        return Err(AudioError::Config(format!(
+            "no usable stream format (default is {fmt:?})"
+        )));
+    }
     Ok((default_cfg.config(), fmt))
 }
 
@@ -4344,5 +4424,219 @@ mod tests {
             wd.evaluate(10_410, false, false, 1_005, 980, 0),
             (true, false, RxWatchdogAction::Reopen { reason: "callback_stall", .. })
         ));
+    }
+
+    #[test]
+    fn pick_best_from_ranges_skips_unsupported_formats_and_prefers_48k_f32_mono() {
+        let range = |ch: u16, min_sr: u32, max_sr: u32, fmt: SampleFormat| {
+            cpal::SupportedStreamConfigRange::new(
+                ch,
+                SampleRate(min_sr),
+                SampleRate(max_sr),
+                cpal::SupportedBufferSize::Unknown,
+                fmt,
+            )
+        };
+
+        // Empty ranges -> None
+        assert!(pick_best_from_ranges(Vec::new()).is_none());
+
+        // Only unsupported formats (e.g. 24-bit/32-bit/F64 hardware default) -> None
+        let only_unsupported = vec![
+            range(2, 48_000, 48_000, SampleFormat::I24),
+            range(2, 48_000, 48_000, SampleFormat::I32),
+            range(2, 48_000, 48_000, SampleFormat::F64),
+        ];
+        assert!(pick_best_from_ranges(only_unsupported).is_none());
+
+        // Mixed ranges including I24/I32, 44.1k F32, 48k U16/I16 stereo, and 48k F32 stereo/mono:
+        // must skip I24/I32 and pick 48 kHz F32 mono.
+        let mixed = vec![
+            range(1, 48_000, 48_000, SampleFormat::I24),
+            range(1, 48_000, 48_000, SampleFormat::I32),
+            range(1, 44_100, 44_100, SampleFormat::F32),
+            range(2, 48_000, 48_000, SampleFormat::U16),
+            range(2, 48_000, 48_000, SampleFormat::I16),
+            range(2, 44_100, 96_000, SampleFormat::F32),
+            range(1, 44_100, 96_000, SampleFormat::F32),
+        ];
+        let (cfg, fmt) = pick_best_from_ranges(mixed).expect("usable range must be selected");
+        assert_eq!(cfg.sample_rate.0, 48_000);
+        assert_eq!(cfg.channels, 1);
+        assert_eq!(fmt, SampleFormat::F32);
+
+        // SignaLink USB (PCM2904): 16-bit integer 48 kHz stereo only -> picks I16 48 kHz stereo.
+        let signalink = vec![range(2, 48_000, 48_000, SampleFormat::I16)];
+        let (cfg, fmt) = pick_best_from_ranges(signalink).expect("I16 48k stereo must be usable");
+        assert_eq!(cfg.sample_rate.0, 48_000);
+        assert_eq!(cfg.channels, 2);
+        assert_eq!(fmt, SampleFormat::I16);
+
+        // U16-only fallback works cleanly.
+        let u16_only = vec![range(1, 48_000, 48_000, SampleFormat::U16)];
+        let (cfg, fmt) = pick_best_from_ranges(u16_only).expect("U16 48k mono must be usable");
+        assert_eq!(cfg.sample_rate.0, 48_000);
+        assert_eq!(fmt, SampleFormat::U16);
+
+        // High-rate-only range (96..=192 kHz) must clamp to 96 kHz, not 192 kHz.
+        let high_only = vec![range(2, 96_000, 192_000, SampleFormat::F32)];
+        let (cfg, _) = pick_best_from_ranges(high_only).expect("96k..=192k must be usable");
+        assert_eq!(cfg.sample_rate.0, 96_000);
+
+        // Non-48 kHz device advertising 8 kHz mono and 44.1 kHz stereo must pick 44.1 kHz (not 8 kHz).
+        let no_48k = vec![
+            range(1, 8_000, 8_000, SampleFormat::F32),
+            range(2, 44_100, 44_100, SampleFormat::F32),
+        ];
+        let (cfg, _) = pick_best_from_ranges(no_48k).expect("44.1k must beat 8k");
+        assert_eq!(cfg.sample_rate.0, 44_100);
+        assert_eq!(cfg.channels, 2);
+    }
+
+    #[test]
+    fn match_device_candidate_prioritizes_numeric_index_and_handles_double_space_usb_codec() {
+        let outputs = vec![
+            (0usize, "BlackHole 2ch".to_owned()),
+            (2usize, "USB AUDIO  CODEC".to_owned()),
+            (5usize, "USB AUDIO  CODEC".to_owned()),
+            (10usize, "FTdx10 Audio".to_owned()),
+        ];
+
+        // Exact numeric index "2" MUST pick index 2 (not substring-match "BlackHole 2ch" at pos 0!)
+        assert_eq!(match_device_candidate(&outputs, "CoreAudio", "2"), Some(1));
+        assert_eq!(match_device_candidate(&outputs, "CoreAudio", "5"), Some(2));
+        // Numeric index "10" MUST pick index 10 (not substring-match "FTdx10" if at another idx)
+        assert_eq!(match_device_candidate(&outputs, "CoreAudio", "10"), Some(3));
+        // Missing numeric index returns None rather than matching digits inside another device name.
+        assert_eq!(match_device_candidate(&outputs, "CoreAudio", "20"), None);
+
+        // Single-space typed query ("USB Audio CODEC") MUST match BurrBrown double-space
+        // "USB AUDIO  CODEC" (matching GUI/TUI audio_select word-by-word behavior).
+        assert_eq!(
+            match_device_candidate(&outputs, "CoreAudio", "USB Audio CODEC"),
+            Some(1)
+        );
+        assert_eq!(
+            match_device_candidate(&outputs, "CoreAudio", "usb codec"),
+            Some(1)
+        );
+        // Exact "<name>, <api>" and cross-API PortAudio suffix match cleanly.
+        assert_eq!(
+            match_device_candidate(&outputs, "CoreAudio", "USB AUDIO  CODEC, CoreAudio"),
+            Some(1)
+        );
+        assert_eq!(
+            match_device_candidate(&outputs, "CoreAudio", "BlackHole 2ch, PortAudio"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn build_device_lists_preserves_split_macos_coreaudio_usb_codec_in_both_directions() {
+        // Simulates macOS AppleUSBAudio splitting a SignaLink USB ("USB AUDIO  CODEC") into
+        // separate input-only and output-only CoreAudio devices, alongside MacBook Air Mic/Speakers
+        // and bidirectional BlackHole 2ch (with distinct per-direction sample rates).
+        let raw = vec![
+            RawProbedDevice {
+                index: 0,
+                name: "BlackHole 2ch".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: Some(44_100),
+                out_sr: Some(48_000),
+                default_in: false,
+                default_out: false,
+            },
+            RawProbedDevice {
+                index: 1,
+                name: "MacBook Air Microphone".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: Some(48_000),
+                out_sr: None,
+                default_in: true,
+                default_out: false,
+            },
+            RawProbedDevice {
+                index: 2,
+                name: "MacBook Air Speakers".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: None,
+                out_sr: Some(48_000),
+                default_in: false,
+                default_out: true,
+            },
+            RawProbedDevice {
+                index: 3,
+                name: "USB AUDIO  CODEC".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: Some(48_000),
+                out_sr: None,
+                default_in: false,
+                default_out: false,
+            },
+            RawProbedDevice {
+                index: 4,
+                name: "USB AUDIO  CODEC".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: None,
+                out_sr: Some(48_000),
+                default_in: false,
+                default_out: false,
+            },
+        ];
+
+        let (inputs, outputs) = build_device_lists_from_raw(raw);
+        let in_ids: Vec<&str> = inputs.iter().map(|d| d.id.as_str()).collect();
+        let out_ids: Vec<&str> = outputs.iter().map(|d| d.id.as_str()).collect();
+
+        assert_eq!(
+            in_ids,
+            vec![
+                "BlackHole 2ch, CoreAudio",
+                "MacBook Air Microphone, CoreAudio",
+                "USB AUDIO  CODEC, CoreAudio",
+            ]
+        );
+        assert_eq!(
+            out_ids,
+            vec![
+                "BlackHole 2ch, CoreAudio",
+                "MacBook Air Speakers, CoreAudio",
+                "USB AUDIO  CODEC, CoreAudio",
+            ]
+        );
+        // Verify per-direction sample rates are preserved independently.
+        assert_eq!(inputs[0].sample_rates, vec![44_100]);
+        assert_eq!(outputs[0].sample_rates, vec![48_000]);
+        // Verify split devices keep their distinct underlying indices.
+        assert_eq!(inputs[2].index, Some(3));
+        assert_eq!(outputs[2].index, Some(4));
+
+        // Duplicate devices in the *same* direction (two identical SignaLinks) fall back to
+        // distinct numeric indices so neither is shadowed.
+        let dup_raw = vec![
+            RawProbedDevice {
+                index: 10,
+                name: "USB AUDIO  CODEC".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: None,
+                out_sr: Some(48_000),
+                default_in: false,
+                default_out: false,
+            },
+            RawProbedDevice {
+                index: 11,
+                name: "USB AUDIO  CODEC".to_owned(),
+                hostapi: "CoreAudio".to_owned(),
+                in_sr: None,
+                out_sr: Some(48_000),
+                default_in: false,
+                default_out: false,
+            },
+        ];
+        let (_, dup_out) = build_device_lists_from_raw(dup_raw);
+        assert_eq!(
+            dup_out.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+            vec!["10", "11"]
+        );
     }
 }

@@ -38,7 +38,7 @@ rustfft = "6"
 realfft = "3"
 flate2 = "1"
 zstd = "0.13"
-cpal = "0.15"
+cpal = "0.16"
 serialport = "4"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
