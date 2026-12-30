@@ -4,6 +4,7 @@
 //! `L2 0x32`), IPC (`:7350` JSON-lines, `:7351` `OHFT`, `:8300/:8301` Winlink TNC, `:8100` KISS),
 //! and CLI/supervisor (`--supervised`, `OHF_READY`, `--list-*-json`, `--busy-replay`) parity.
 
+mod ack_gateway;
 mod api_srv;
 mod config_file;
 mod kiss;
@@ -315,6 +316,18 @@ struct Cli {
     /// When `--directory-url` is set, send skimmer presence heartbeats only (do not POST decoded spots).
     #[arg(long = "directory-no-spots")]
     directory_no_spots: bool,
+    /// Opt-in: act as a closed-loop RF Spot-ACK TX gateway for `--directory-url` (off by default).
+    /// Requires `--directory-url`, `OHF_DIRECTORY_TOKEN`, attended mode, and a canonical OHFD dial frequency.
+    #[arg(long = "ohfd-ack-gateway", action = ArgAction::SetTrue, overrides_with = "no_ohfd_ack_gateway")]
+    ohfd_ack_gateway: bool,
+    #[arg(long = "no-ohfd-ack-gateway", action = ArgAction::SetTrue, overrides_with = "ohfd_ack_gateway")]
+    no_ohfd_ack_gateway: bool,
+    /// Hard hourly cap on RF Spot-ACK transmissions when `--ohfd-ack-gateway` is enabled (1..=30, default 12).
+    #[arg(long = "ohfd-ack-max-per-hour", default_value_t = ack_gateway::DEFAULT_ACK_GATEWAY_MAX_PER_HOUR)]
+    ohfd_ack_max_per_hour: u32,
+    /// Digital TX power backoff (0..=30 dB) applied to RF Spot-ACK transmissions (default 0 dB).
+    #[arg(long = "ohfd-ack-tx-backoff-db", default_value_t = 0.0)]
+    ohfd_ack_tx_backoff_db: f64,
 
     /// Opt-in upload of anonymized PHY/L2/ACM/BUSY/propagation telemetry for ML model training (off by default).
     #[arg(long = "ml-telemetry", action = ArgAction::SetTrue, overrides_with = "no_ml_telemetry")]
@@ -745,6 +758,12 @@ fn main() -> ExitCode {
     if cli.relay && cli.unattended {
         println!(
             "[ohf-modemd] REFUSED: --relay (1-hop skip-zone relay) is attended-only and cannot run with --unattended."
+        );
+        return ExitCode::from(2);
+    }
+    if cli.ohfd_ack_gateway && !cli.no_ohfd_ack_gateway && cli.unattended {
+        println!(
+            "[ohf-modemd] REFUSED: --ohfd-ack-gateway is attended-only in v1 and cannot run with --unattended."
         );
         return ExitCode::from(2);
     }
@@ -1628,6 +1647,9 @@ fn main() -> ExitCode {
         Arc::new(std::sync::Mutex::new(None));
     let directory_slot: Arc<std::sync::Mutex<Option<Arc<ohf_igate::OhfdDirectoryClient>>>> =
         Arc::new(std::sync::Mutex::new(None));
+    let ohfd_tx_pair: Arc<std::sync::Mutex<Option<(api_srv::OhfdTxFn, api_srv::OhfdAbortFn)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let ohfd_tx_pair_init = Arc::clone(&ohfd_tx_pair);
     let ohfd_service: Option<Arc<ohfd::OhfdService>> = {
         let eng_dial = Arc::clone(&engine);
         let api_ev = Arc::clone(&api);
@@ -1756,6 +1778,7 @@ fn main() -> ExitCode {
                 // Polled per audio block once the scan cooldown elapses: use the cheap accessor,
                 // not a full `get_status()` snapshot.
                 svc.set_pause_scans_fn(Some(Arc::new(move || eng_pause.ohfd_scans_should_pause())));
+                *ohfd_tx_pair_init.lock().unwrap() = Some((Arc::clone(&tx_fn), Arc::clone(&abort_fn)));
                 api.set_ohfd(Arc::clone(&svc), tx_fn, abort_fn);
                 Some(svc)
             }
@@ -2080,6 +2103,114 @@ fn main() -> ExitCode {
 
     engine.start();
 
+    let ack_gateway_svc: Option<ack_gateway::OhfdAckGateway> =
+        if cli.ohfd_ack_gateway && !cli.no_ohfd_ack_gateway {
+            let token = std::env::var("OHF_DIRECTORY_TOKEN")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            match (
+                cli.directory_url.trim(),
+                directory_client.is_some(),
+                token,
+                ohfd_service.as_ref(),
+                ohfd_tx_pair.lock().unwrap().clone(),
+            ) {
+                ("", _, _, _, _) => {
+                    eprintln!("[ohf-modemd] --ohfd-ack-gateway disabled: --directory-url is required");
+                    None
+                }
+                (_, false, _, _, _) => {
+                    eprintln!(
+                        "[ohf-modemd] --ohfd-ack-gateway disabled: OHFD directory client failed to start (check --grid and --callsign)"
+                    );
+                    None
+                }
+                (_, _, None, _, _) => {
+                    eprintln!(
+                        "[ohf-modemd] --ohfd-ack-gateway disabled: OHF_DIRECTORY_TOKEN env var is required"
+                    );
+                    None
+                }
+                (dir_url, true, Some(tok), Some(svc), Some((tx_fn, abort_fn))) => {
+                    let eng_cs = Arc::clone(&engine);
+                    let eng_dial = Arc::clone(&engine);
+                    let eng_chk = Arc::clone(&engine);
+                    let svc_dial = Arc::clone(svc);
+                    let clean_backoff = if cli.ohfd_ack_tx_backoff_db.is_finite() {
+                        cli.ohfd_ack_tx_backoff_db.clamp(0.0, 30.0)
+                    } else {
+                        0.0
+                    };
+                    let gw_cfg = ack_gateway::OhfdAckGatewayConfig {
+                        base_url: dir_url.to_owned(),
+                        token: tok,
+                        grid: cli.grid.trim().to_owned(),
+                        power_dbm: Some(
+                            (f64::from(cli.pwr_dbm) - clean_backoff)
+                                .round()
+                                .clamp(-30.0, 60.0) as i8,
+                        ),
+                        max_per_hour: cli.ohfd_ack_max_per_hour,
+                        tx_backoff_db: clean_backoff,
+                        simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+                        ..ack_gateway::OhfdAckGatewayConfig::default()
+                    };
+                    match ack_gateway::OhfdAckGateway::start(
+                        gw_cfg,
+                        Arc::new(move || eng_cs.local_callsign()),
+                        Arc::new(move || {
+                            let st = svc_dial.status();
+                            if !st.enabled {
+                                return None;
+                            }
+                            let hz = eng_dial
+                                .get_status()
+                                .dial_freq_hz
+                                .filter(|f| f.is_finite() && *f > 0.0)?;
+                            ohf_igate::canonical_ohfd_band_for_rx_freq(
+                                hz.round() as u64,
+                                f64::from(st.center_hz),
+                            )
+                            .map(|(band, _)| (band.to_owned(), hz))
+                        }),
+                        Arc::new(move |carrier_hz| eng_chk.check_ohfd_tx_allowed(carrier_hz)),
+                        Arc::clone(svc),
+                        tx_fn,
+                        abort_fn,
+                    ) {
+                        Ok(gw) => {
+                            println!(
+                                "[ohf-modemd] OHFD Spot-ACK TX Gateway ACTIVE (url={}, max={}/hr, backoff={:.1} dB)",
+                                dir_url,
+                                cli.ohfd_ack_max_per_hour.clamp(
+                                    ack_gateway::MIN_ACK_GATEWAY_MAX_PER_HOUR,
+                                    ack_gateway::MAX_ACK_GATEWAY_MAX_PER_HOUR
+                                ),
+                                clean_backoff
+                            );
+                            if !backend.has_live_cat_freq() {
+                                println!(
+                                    "[ohf-modemd] WARNING: --ohfd-ack-gateway is running without live CAT dial tracking — keep your rig tuned to the configured canonical OHFD frequency or enable CAT."
+                                );
+                            }
+                            Some(gw)
+                        }
+                        Err(e) => {
+                            eprintln!("[ohf-modemd] --ohfd-ack-gateway disabled: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!("[ohf-modemd] --ohfd-ack-gateway disabled: OHFD service unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
     let mut banner = format!(
         "[ohf-modemd] Callsign={} | Backend={} | PTT={} | Gear={}..{} | L2-API={}:{}",
         engine.local_callsign(),
@@ -2194,7 +2325,13 @@ fn main() -> ExitCode {
         fields.insert("status".into(), json!(st));
         l.log_event("shutdown", fields);
     }
+    if let Some(ref gw) = ack_gateway_svc {
+        gw.signal_stop();
+    }
     engine.stop();
+    if let Some(ref gw) = ack_gateway_svc {
+        gw.stop_with_timeout(Duration::from_secs(2));
+    }
     if let Some(ref o) = ohfd_service {
         o.close();
     }
