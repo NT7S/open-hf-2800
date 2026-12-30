@@ -46,7 +46,7 @@ Implemented in [`native/crates/ohf-phy/src/deep_snr.rs`](../native/crates/ohf-ph
 
 `decode_ohfd_baseband()` processes the rolling 130 s (`104,000`-sample) 800 Hz complex baseband window through:
 
-1. **QRM & QRN mitigation:** Kurtosis-gated impulsive QRN zero-blanking (`≥ 3.5σ` pre / `≥ 3.2σ` post) plus up to 12 iterations of time-domain persistent & drifting CW excision (subtracting stationary or drifting carriers `≥ +10.5` / `+15 dB` down to `0.0008 Hz` resolution).
+1. **QRM & QRN mitigation:** Local `2.0 s` (`1600`-sample) kurtosis-gated impulsive QRN zero-blanking (`≥ 3.5σ` pre / `≥ 3.2σ` post, capped to runs `≤ 300 ms` with a sustained `200 ms` block-boundary continuity guard so strong `OHFD30`/`OHFD60`/`OHFD120` bursts in long ring buffers are never self-blanked) plus up to 12 iterations of time-domain persistent & drifting CW excision (subtracting stationary or drifting carriers `≥ +10.5` / `+15 dB` down to `0.0008 Hz` resolution).
 2. **3D spectrogram search + 2-stage refinement:** 4× time / 2× frequency oversampled search across `(t0, f0, drift)` over the 200 Hz sub-band and `±4.0 Hz/min` drift, keeping up to 32 NMS peaks per tier and refining each with a 61-point fine search. A post-refinement pure-noise gate (`best_nc < 1.50 && best_coh < 7.0`) rejects obvious noise before BP/OSD (~4.2× faster idle scans on modest PCs).
 3. **4-pass soft demodulation + BP + OSD-3:**
    - Pass 1: Non-coherent exact `ln(I₀)` LLRs → 60-iteration Sum-Product BP.

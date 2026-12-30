@@ -2404,7 +2404,7 @@ impl AppState {
                 if is_qso_stream && !src.trim().is_empty() {
                     let my_call = self.config.callsign.trim().to_ascii_uppercase();
                     let not_self = my_call.is_empty()
-                        || !crate::pota_qso::same_base_callsign(&src, &my_call);
+                        || !crate::pota_qso::same_station_callsign(&src, &my_call);
                     let cur_rf_hz = eff_rf_hz.or_else(|| {
                         crate::adif::effective_rf_freq_hz(
                             self.link_status.as_ref().and_then(|s| s.dial_freq_hz),
@@ -2454,7 +2454,7 @@ impl AppState {
                         // Hunter Turn-2 completion (or Activator receiving TU/TUNEXT tail-end):
                         let tunext_thanks_us = !qso_tu_call.is_empty()
                             && !my_call.is_empty()
-                            && crate::pota_qso::same_base_callsign(&qso_tu_call, &my_call);
+                            && crate::pota_qso::same_station_callsign(&qso_tu_call, &my_call);
                         if addressed_to_us || tunext_thanks_us {
                             let already_logged_today = crate::pota_qso::is_dupe_qso(
                                 &self.qso_log,
@@ -2465,7 +2465,7 @@ impl AppState {
                             );
                             let mut log_entry: Option<QsoLogEntry> = None;
                             if let Some(active) = &mut self.pota_qso.active {
-                                if crate::pota_qso::same_base_callsign(&active.peer_call, &src) {
+                                if crate::pota_qso::same_station_callsign(&active.peer_call, &src) {
                                     if !extracted_grid.is_empty() {
                                         active.their_grid = extracted_grid.clone();
                                     }
@@ -3221,13 +3221,13 @@ impl AppState {
 
     /// Originator of the bulletin with `bid`, if exactly one known bulletin has that bid.
     /// Look up heard peer `SIG` / `SIG_INFO` from Fast-QSO pileup or active QSO state (matching
-    /// by base callsign) so TUI manual logging (`l` / `/log`) records P2P / S2S refs like GUI.
+    /// by station callsign) so TUI manual logging (`l` / `/log`) records P2P / S2S refs like GUI.
     pub fn heard_fast_qso_sig_for_call(&self, call: &str) -> (String, String) {
         if let Some(pe) = self
             .pota_qso
             .pileup
             .iter()
-            .find(|p| crate::pota_qso::same_base_callsign(&p.call, call) && !p.sig_info.trim().is_empty())
+            .find(|p| crate::pota_qso::same_station_callsign(&p.call, call) && !p.sig_info.trim().is_empty())
         {
             let sig = if pe.sig.trim().is_empty() {
                 crate::pota_qso::infer_sig_from_ref(&pe.sig_info)
@@ -3241,7 +3241,7 @@ impl AppState {
             }
         }
         if let Some(a) = &self.pota_qso.active {
-            if crate::pota_qso::same_base_callsign(&a.peer_call, call)
+            if crate::pota_qso::same_station_callsign(&a.peer_call, call)
                 && !a.their_sig_info.trim().is_empty()
             {
                 let sig = if a.their_sig.trim().is_empty() {
@@ -4741,6 +4741,11 @@ impl AppController {
         (self.wake_ui)();
     }
 
+    pub fn clear_active_fast_qso(&self) {
+        self.state.lock().unwrap().pota_qso.active = None;
+        (self.wake_ui)();
+    }
+
     /// Send a Rapid / Field QSO `CQ` burst on `StreamId::Qso` (compact CBOR in Field mode when
     /// enabled, or formatted text in Casual mode), honoring explicit narrow gear selection or
     /// auto-selecting `N1` on narrow slots.
@@ -4848,7 +4853,7 @@ impl AppController {
                 .pota_qso
                 .pileup
                 .iter()
-                .find(|p| crate::pota_qso::same_base_callsign(&p.call, &dst_norm))
+                .find(|p| crate::pota_qso::same_station_callsign(&p.call, &dst_norm))
                 .cloned();
             let heard = st
                 .heard
@@ -4856,7 +4861,7 @@ impl AppController {
                 .or_else(|| {
                     st.heard
                         .values()
-                        .find(|h| crate::pota_qso::same_base_callsign(&h.callsign, &dst_norm))
+                        .find(|h| crate::pota_qso::same_station_callsign(&h.callsign, &dst_norm))
                 })
                 .cloned();
             let slot = carrier_hz
@@ -4872,7 +4877,7 @@ impl AppController {
                 .map(|p| p.rec_gear.clone())
                 .filter(|g| !g.is_empty());
             let prev_logged = st.pota_qso.active.as_ref().is_some_and(|a| {
-                a.auto_logged && crate::pota_qso::same_base_callsign(&a.peer_call, &dst_norm)
+                a.auto_logged && crate::pota_qso::same_station_callsign(&a.peer_call, &dst_norm)
             });
             (
                 st.config.callsign.trim().to_ascii_uppercase(),

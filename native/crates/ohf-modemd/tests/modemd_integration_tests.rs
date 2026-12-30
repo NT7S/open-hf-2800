@@ -278,7 +278,9 @@ impl ApiClient {
                 Ok(0) => panic!("API connection closed"),
                 Ok(_) => {
                     let v: Value = serde_json::from_str(line.trim()).unwrap();
-                    if v.get("ok").is_some() {
+                    let is_status_reply =
+                        v.get("event").and_then(Value::as_str) == Some("LINK_STATUS");
+                    if v.get("ok").is_some() && (v.get("event").is_none() || is_status_reply) {
                         return v;
                     }
                     self.events.push(v);

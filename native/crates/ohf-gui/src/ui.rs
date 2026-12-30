@@ -2377,7 +2377,7 @@ impl OhfGuiApp {
         let next_pileup_exists = !tu_target_call.is_empty()
             && pileup
                 .iter()
-                .any(|p| !ohf_app::same_base_callsign(&p.call, &tu_target_call));
+                .any(|p| !ohf_app::same_station_callsign(&p.call, &tu_target_call));
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
@@ -2412,7 +2412,7 @@ impl OhfGuiApp {
             );
             if ui
                 .button("Clear")
-                .on_hover_text("Clear Work, Grid, Ref, S, and R fields")
+                .on_hover_text("Clear Work, Grid, Ref, S, R fields and dismiss the active Quick-ACK status pill")
                 .clicked()
             {
                 self.qso_call.clear();
@@ -2421,6 +2421,7 @@ impl OhfGuiApp {
                 self.qso_their_sig_info.clear();
                 self.qso_rst_sent.clear();
                 self.qso_rst_rcvd.clear();
+                self.ctrl.clear_active_fast_qso();
             }
 
             let cq_preview = ohf_app::format_field_cq_text(&pota_cfg, &rapid_cq_tmpl, &mycall, &mygrid);
@@ -2663,7 +2664,10 @@ impl OhfGuiApp {
                                                             .unwrap_or_else(|| format!("{:.0}", pe.carrier_hz));
                                                         ui.horizontal(|ui| {
                                                             let lbl = ui.selectable_label(
-                                                                self.qso_call.eq_ignore_ascii_case(&pe.call),
+                                                                ohf_app::same_station_callsign(
+                                                                    &self.qso_call,
+                                                                    &pe.call,
+                                                                ),
                                                                 &pe.call,
                                                             );
                                                             if lbl.clicked() {
@@ -2795,7 +2799,7 @@ impl OhfGuiApp {
                                         self.qso_grid = hst.grid.clone();
                                         self.qso_rst_sent = format!("{:+.0}", hst.snr_db);
                                         if let Some(pe) = pileup.iter().find(|p| {
-                                            ohf_app::same_base_callsign(&p.call, &hst.callsign)
+                                            ohf_app::same_station_callsign(&p.call, &hst.callsign)
                                         }) {
                                             self.qso_their_sig = pe.sig.clone();
                                             self.qso_their_sig_info = pe.sig_info.clone();
@@ -2869,7 +2873,7 @@ impl OhfGuiApp {
                                         self.qso_rst_sent = format!("{s:+.0}");
                                     }
                                     if let Some(pe) = pileup.iter().find(|p| {
-                                        ohf_app::same_base_callsign(&p.call, &item.src)
+                                        ohf_app::same_station_callsign(&p.call, &item.src)
                                     }) {
                                         self.qso_grid = pe.grid.clone();
                                         self.qso_their_sig = pe.sig.clone();

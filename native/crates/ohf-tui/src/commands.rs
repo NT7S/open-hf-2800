@@ -1976,7 +1976,7 @@ pub fn execute_input_line(
                 let heard = st.heard.get(&call).or_else(|| {
                     st.heard
                         .values()
-                        .find(|h| ohf_app::same_base_callsign(&h.callsign, &call))
+                        .find(|h| ohf_app::same_station_callsign(&h.callsign, &call))
                 });
                 let eff_slot = heard.map(|h| h.carrier_hz).unwrap_or(active_slot_hz);
                 let freq = ohf_app::effective_rf_freq_hz(
@@ -2114,7 +2114,7 @@ pub fn execute_input_line(
             let Some(arg) = rest.first() else {
                 let cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
                 return CommandOutcome::Notice(format!(
-                    "Quick-ACK ({}) is {} (max_retries={}; usage: /qack on|off [0..3])",
+                    "Quick-ACK ({}) is {} (max_retries={}; usage: /qack on|off [0..3] | clear)",
                     cfg.mode.label(),
                     if cfg.effective_quick_ack() { "ON" } else { "OFF" },
                     cfg.max_retries
@@ -2122,9 +2122,17 @@ pub fn execute_input_line(
             };
             let mut cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
             match arg.to_ascii_lowercase().as_str() {
+                "clear" => {
+                    ctrl.clear_active_fast_qso();
+                    return CommandOutcome::Notice("Cleared active Quick-ACK status.".into());
+                }
                 "on" | "true" | "1" => cfg.set_effective_quick_ack(true),
                 "off" | "false" | "0" => cfg.set_effective_quick_ack(false),
-                _ => return CommandOutcome::Error("Usage: /qack on|off [retries 0..3]".into()),
+                _ => {
+                    return CommandOutcome::Error(
+                        "Usage: /qack on|off [retries 0..3] | clear".into(),
+                    )
+                }
             }
             if let Some(r_str) = rest.get(1) {
                 match r_str.parse::<u8>() {
@@ -3061,6 +3069,38 @@ mod tests {
             execute_input_line("/qack on 9", &ctrl, 1150.0),
             CommandOutcome::Error(_)
         ));
+        ctrl.state.lock().unwrap().pota_qso.active = Some(ohf_app::ActiveFastQso {
+            submit_id: 1,
+            peer_call: "W1AW".into(),
+            carrier_hz: 1150.0,
+            gear: "N1".into(),
+            stage: "EXCH".into(),
+            tx_seq: Some(42),
+            submit_epoch: 1,
+            ack_requested: true,
+            max_retries: 2,
+            phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                seq: 42,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            rst_sent: "+10".into(),
+            rst_rcvd: String::new(),
+            their_grid: "FN31".into(),
+            their_sig: String::new(),
+            their_sig_info: String::new(),
+            tu_prev_call: None,
+            auto_logged: false,
+            started_utc: chrono::Utc::now(),
+        });
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("Cleared")
+        ));
+        assert!(
+            ctrl.state.lock().unwrap().pota_qso.active.is_none(),
+            "/qack clear must clear pota_qso.active"
+        );
         assert!(matches!(
             execute_input_line("/autolog off", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("disabled")
