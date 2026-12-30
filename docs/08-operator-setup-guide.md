@@ -172,7 +172,7 @@ Pick whichever PTT method matches your station (the legacy Python `ohf-daemon` a
     --ptt vox --tx-gain 0.45
   ```
 - **Headless Linux / Raspberry Pi `systemd` Service:**
-  The `.deb` and Arch packages install `/usr/lib/systemd/system/ohf-modemd.service`. Edit `/etc/open-hf-2800/modemd.env` to set `CALLSIGN`, hardware ALSA `hw:`/`plughw:` audio device names (not desktop `pipewire`/`default`), and `PTT`, then run:
+  The `.deb` and Arch packages install `/usr/lib/systemd/system/ohf-modemd.service`. Edit `/etc/open-hf-2800/modemd.env` to set `CALLSIGN`, your hardware ALSA audio device name from `ohf-modemd --list-audio` (or an explicit `hw:`/`plughw:` PCM, not desktop `pipewire`/`default`), and `PTT`, then run:
   ```bash
   sudo systemctl enable --now ohf-modemd
   journalctl -u ohf-modemd -f

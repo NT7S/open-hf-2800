@@ -135,6 +135,64 @@ pub fn substring_matches<'a>(query: &str, devices: &'a [AudioDeviceInfo]) -> Vec
         .collect()
 }
 
+const EXPLICIT_ALSA_PCM_PREFIXES: &[&str] = &[
+    "hw:",
+    "plughw:",
+    "sysdefault:",
+    "default:",
+    "dsnoop:",
+    "dmix:",
+    "dshare:",
+    "front:",
+    "rear:",
+    "center_lfe:",
+    "side:",
+    "surround21:",
+    "surround40:",
+    "surround41:",
+    "surround50:",
+    "surround51:",
+    "surround71:",
+    "iec958:",
+    "hdmi:",
+    "spdif:",
+    "plug:",
+    "pulse:",
+    "usbstream:",
+    "modem:",
+    "phoneline:",
+];
+
+fn explicit_alsa_pcm_name(saved: &str) -> Option<&str> {
+    let v = saved.trim();
+    if v.is_empty() {
+        return None;
+    }
+    let base = match v.rsplit_once(", ") {
+        Some((head, tail))
+            if tail.trim().eq_ignore_ascii_case("ALSA")
+                || tail.trim().eq_ignore_ascii_case("PortAudio") =>
+        {
+            head.trim()
+        }
+        Some((_, tail)) if tail.trim().eq_ignore_ascii_case("PipeWire") => return None,
+        _ => v,
+    };
+    if base.eq_ignore_ascii_case("sysdefault") {
+        return Some(base);
+    }
+    for &prefix in EXPLICIT_ALSA_PCM_PREFIXES {
+        if base.len() >= prefix.len() && base[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = base[prefix.len()..].trim();
+            if !rest.is_empty() && !rest.chars().any(|c| c.is_control()) {
+                return Some(base);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 pub fn resolve_audio_selection(saved: &str, devices: &[AudioDeviceInfo]) -> AudioSelection {
     let v = saved.trim();
     if v.is_empty() {
@@ -145,6 +203,21 @@ pub fn resolve_audio_selection(saved: &str, devices: &[AudioDeviceInfo]) -> Audi
             id: stable_id_in(d, devices),
             label: device_label_in(d, devices),
         };
+    }
+    // Explicit Linux ALSA PCM selectors (e.g. `hw:CODEC,0`, `plughw:CARD=CODEC,DEV=0, ALSA`,
+    // `plughw:Loopback,1,0`) are opened directly by `ohf-rig` even though `cpal 0.16` enumerates
+    // ALSA cards by long name. Preserve them as valid selections when running on an ALSA/PipeWire
+    // host instead of flagging them "(not found)".
+    if devices
+        .iter()
+        .any(|d| matches!(hostapi_of(d), "ALSA" | "PipeWire"))
+    {
+        if let Some(pcm) = explicit_alsa_pcm_name(v) {
+            return AudioSelection::Found {
+                id: v.to_string(),
+                label: format!("{pcm} — ALSA (direct PCM)"),
+            };
+        }
     }
     if !is_numeric(v) {
         // Typed name or substring (e.g. "USB Audio CODEC" on Linux ALSA, where the "(hw:2,0)" part of
@@ -546,5 +619,50 @@ mod save_tests {
                     .into(),
             }
         );
+    }
+
+    #[test]
+    fn explicit_alsa_pcm_selectors_remain_valid_under_cpal_016_card_names() {
+        let alsa_cards = vec![
+            dev(0, "default", "ALSA"),
+            dev(1, "USB Audio CODEC", "ALSA"),
+            dev(2, "Loopback", "ALSA"),
+        ];
+        for (saved, expected_pcm) in [
+            ("hw:CODEC,0", "hw:CODEC,0"),
+            ("plughw:Loopback,1,0", "plughw:Loopback,1,0"),
+            ("plughw:CARD=CODEC,DEV=0, ALSA", "plughw:CARD=CODEC,DEV=0"),
+            ("sysdefault, ALSA", "sysdefault"),
+        ] {
+            assert_eq!(
+                resolve_audio_selection(saved, &alsa_cards),
+                AudioSelection::Found {
+                    id: saved.into(),
+                    label: format!("{expected_pcm} — ALSA (direct PCM)"),
+                }
+            );
+            assert_eq!(
+                migrate_audio_setting(saved, &alsa_cards),
+                None,
+                "saved explicit ALSA PCM {saved:?} must not be overwritten"
+            );
+        }
+
+        // Malformed empty ALSA target or mismatched PipeWire suffix still reports Missing.
+        assert!(matches!(
+            resolve_audio_selection("hw:", &alsa_cards),
+            AudioSelection::Missing { .. }
+        ));
+        assert!(matches!(
+            resolve_audio_selection("plughw:CARD=CODEC,DEV=0, PipeWire", &alsa_cards),
+            AudioSelection::Missing { .. }
+        ));
+
+        // On non-ALSA hosts (e.g. macOS CoreAudio), ALSA PCM prefixes are NOT treated as Found.
+        let mac_devs = vec![dev(0, "USB AUDIO  CODEC", "CoreAudio")];
+        assert!(matches!(
+            resolve_audio_selection("hw:CODEC,0", &mac_devs),
+            AudioSelection::Missing { .. }
+        ));
     }
 }

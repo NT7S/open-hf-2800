@@ -415,6 +415,74 @@ fn strip_hostapi_suffix<'a>(query: &'a str, api: &str) -> Option<&'a str> {
     }
 }
 
+/// Explicit ALSA PCM definition prefixes (e.g. `hw:CODEC,0`, `plughw:Loopback,1,0`,
+/// `plughw:CARD=CODEC,DEV=0, ALSA`, `dsnoop:CARD=CODEC,DEV=0`) that `cpal 0.16`'s card-level
+/// ALSA enumerator no longer exposes as device names.
+pub(crate) const ALSA_EXPLICIT_PCM_PREFIXES: &[&str] = &[
+    "hw:",
+    "plughw:",
+    "sysdefault:",
+    "default:",
+    "dsnoop:",
+    "dmix:",
+    "dshare:",
+    "front:",
+    "rear:",
+    "center_lfe:",
+    "side:",
+    "surround21:",
+    "surround40:",
+    "surround41:",
+    "surround50:",
+    "surround51:",
+    "surround71:",
+    "iec958:",
+    "hdmi:",
+    "spdif:",
+    "plug:",
+    "pulse:",
+    "usbstream:",
+    "modem:",
+    "phoneline:",
+];
+
+/// Parse an explicit ALSA PCM selector (such as `hw:CODEC,0`, `plughw:Loopback,1,0`,
+/// `plughw:CARD=CODEC,DEV=0, ALSA`, `dsnoop:CARD=CODEC,DEV=0`, or `sysdefault, ALSA`) into the
+/// normalized ALSA PCM string suitable for `alsa::PCM::new()`.
+///
+/// Returns `None` for non-explicit selectors (e.g. `"USB Audio CODEC, ALSA"`, `"default"`,
+/// `"pipewire"`, `"Loopback"`, numeric indices) so `cpal`'s device matcher handles them.
+/// Returns `Some(Err(..))` if an explicit ALSA prefix has an empty target or control characters.
+pub(crate) fn parse_explicit_alsa_pcm(query: &str) -> Option<Result<String, AudioError>> {
+    let q = query.trim();
+    if q.is_empty() {
+        return None;
+    }
+    let base = strip_hostapi_suffix(q, "ALSA")
+        .or_else(|| strip_hostapi_suffix(q, "PortAudio"))
+        .unwrap_or(q);
+    if base.eq_ignore_ascii_case("sysdefault") {
+        return Some(Ok("sysdefault".to_owned()));
+    }
+    for &prefix in ALSA_EXPLICIT_PCM_PREFIXES {
+        if base.len() >= prefix.len() && base[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            let rest = base[prefix.len()..].trim();
+            if rest.is_empty() {
+                return Some(Err(AudioError::DeviceNotFound(format!(
+                    "empty ALSA PCM target in '{q}'"
+                ))));
+            }
+            if rest.chars().any(|c| c.is_control()) {
+                return Some(Err(AudioError::Config(format!(
+                    "invalid control character in ALSA PCM selector: '{q}'"
+                ))));
+            }
+            return Some(Ok(format!("{prefix}{rest}")));
+        }
+    }
+    None
+}
+
 fn is_alsa_only_selector(query: &str) -> bool {
     let q = query.trim();
     if q.is_empty() || q.chars().all(|c| c.is_ascii_digit()) {
@@ -430,19 +498,7 @@ fn is_alsa_only_selector(query: &str) -> bool {
     ) {
         return true;
     }
-    const ALSA_PREFIXES: &[&str] = &[
-        "hw:",
-        "plughw:",
-        "front:",
-        "surround",
-        "iec958:",
-        "dmix:",
-        "dsnoop:",
-        "sysdefault:",
-        "default:",
-        "pulse:",
-    ];
-    ALSA_PREFIXES.iter().any(|p| low.starts_with(p))
+    ALSA_EXPLICIT_PCM_PREFIXES.iter().any(|p| low.starts_with(p))
 }
 
 /// True if `query` could target a PipeWire node (and therefore warrants querying `pw-dump`).
@@ -959,5 +1015,83 @@ mod tests {
         );
         assert!(format_alsa_pipewire_pcm("").is_err());
         assert!(format_alsa_pipewire_pcm("bad\nnode").is_err());
+    }
+
+    #[test]
+    fn parse_explicit_alsa_pcm_handles_saved_and_documented_selectors() {
+        // Saved/documented ALSA PCM selectors (including snd-aloop device 1 and cpal 0.15 ", ALSA" IDs)
+        for (input, expected) in [
+            ("hw:CODEC,0", "hw:CODEC,0"),
+            ("HW:CODEC,0", "hw:CODEC,0"),
+            ("plughw:Loopback,1,0", "plughw:Loopback,1,0"),
+            ("plughw:CARD=CODEC,DEV=0", "plughw:CARD=CODEC,DEV=0"),
+            ("plughw:CARD=CODEC,DEV=0, ALSA", "plughw:CARD=CODEC,DEV=0"),
+            ("plughw:CARD=CODEC,DEV=0, PortAudio", "plughw:CARD=CODEC,DEV=0"),
+            ("dsnoop:CARD=CODEC,DEV=0, ALSA", "dsnoop:CARD=CODEC,DEV=0"),
+            ("dmix:CARD=CODEC,DEV=0", "dmix:CARD=CODEC,DEV=0"),
+            ("sysdefault:CARD=CODEC, ALSA", "sysdefault:CARD=CODEC"),
+            ("sysdefault, ALSA", "sysdefault"),
+            ("sysdefault", "sysdefault"),
+            ("default:CARD=CODEC, ALSA", "default:CARD=CODEC"),
+            ("front:CARD=PCH,DEV=0", "front:CARD=PCH,DEV=0"),
+            ("surround51:CARD=PCH,DEV=0", "surround51:CARD=PCH,DEV=0"),
+            ("iec958:CARD=PCH,DEV=0", "iec958:CARD=PCH,DEV=0"),
+            ("plug:dmix", "plug:dmix"),
+        ] {
+            let got = parse_explicit_alsa_pcm(input)
+                .unwrap_or_else(|| panic!("expected Some for {input:?}"))
+                .unwrap_or_else(|e| panic!("expected Ok for {input:?}, got {e}"));
+            assert_eq!(got, expected, "selector {input:?}");
+            assert!(
+                !selector_may_be_pipewire(input),
+                "explicit ALSA selector {input:?} must bypass pw-dump"
+            );
+        }
+
+        // Empty target or control chars after an explicit ALSA prefix must fail closed.
+        for bad in ["hw:", "plughw:   ", "hw:, ALSA"] {
+            assert!(
+                matches!(
+                    parse_explicit_alsa_pcm(bad),
+                    Some(Err(AudioError::DeviceNotFound(_)))
+                ),
+                "expected DeviceNotFound for empty ALSA target {bad:?}"
+            );
+        }
+        for ctrl in ["hw:CODEC\0,0", "plughw:Loopback\n,1,0"] {
+            assert!(
+                matches!(
+                    parse_explicit_alsa_pcm(ctrl),
+                    Some(Err(AudioError::Config(_)))
+                ),
+                "expected Config error for control char in {ctrl:?}"
+            );
+        }
+
+        // Non-explicit card names, cpal builtins, numeric indices, and PipeWire selectors must
+        // return None so cpal / PipeWire resolution handles them.
+        for non_explicit in [
+            "",
+            "default",
+            "default, ALSA",
+            "pipewire",
+            "pipewire, ALSA",
+            "pulse",
+            "pulse, ALSA",
+            "USB Audio CODEC",
+            "USB Audio CODEC, ALSA",
+            "Loopback",
+            "Loopback, ALSA",
+            "2",
+            "pipewire:alsa_input.usb-CODEC-00",
+            "Surround Speakers",
+        ] {
+            assert!(
+                parse_explicit_alsa_pcm(non_explicit).is_none(),
+                "selector {non_explicit:?} must NOT be hijacked by explicit ALSA PCM parser"
+            );
+        }
+        // A PipeWire node named "Surround Speakers" is not an ALSA surround51: PCM prefix.
+        assert!(selector_may_be_pipewire("Surround Speakers"));
     }
 }
