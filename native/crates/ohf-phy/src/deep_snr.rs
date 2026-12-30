@@ -2220,16 +2220,22 @@ fn excise_persistent_cw_tones(bb: &[Complex64], planner: &mut FftPlanner<f64>) -
 /// overlapping `OHFD60`) burst has global excess kurtosis `~1/0.21 - 2 = +2.7 >= 2.0`, so running
 /// a global kurtosis blanker against the 79%-quiet global median blanks ~97% of valid strong
 /// `OHFD30` signals! Evaluating kurtosis and robust RMS inside local `2.0 s` (`1600`-sample)
-/// blocks and capping blanked runs to `<= 300 ms` (`240` samples, with a boundary continuity guard
-/// against sustained turn-on/turn-off edges) preserves 100% of strong `OHFD30`/`OHFD60`/`OHFD120`
-/// frames in arbitrary-length ring buffers while still zero-blanking real impulsive QRN crashes.
+/// blocks and capping blanked runs to `<= 300 ms` (`240` samples, with a sustained `200 ms`
+/// boundary continuity guard against turn-on/turn-off edges) preserves 100% of strong
+/// `OHFD30`/`OHFD60`/`OHFD120` frames in arbitrary-length ring buffers while still zero-blanking
+/// real impulsive QRN crashes (including crashes straddling a 2.0 s boundary with decaying FIR
+/// ringing tails). Rare QRN bursts lasting 300–500 ms are intentionally left unblanked as a
+/// safety margin for burst edges.
 fn blank_ohfd_qrn_local(
     bb: &[Complex64],
     threshold_sigma: f64,
     kurtosis_gate: f64,
 ) -> Vec<Complex64> {
     const LOCAL_WIN_SAMPLES: usize = 1_600; // 2.0 s @ 800 Hz baseband
+    const MIN_KURTOSIS_CHUNK_SAMPLES: usize = 128; // Skip noisy kurtosis on tiny trailing chunks
     const MAX_SPIKE_RUN_SAMPLES: usize = 240; // 300 ms @ 800 Hz baseband
+    const BOUNDARY_CONT_WIN_SAMPLES: usize = 160; // 200 ms sustained continuation check across boundary
+    const MIN_BOUNDARY_CONT_SAMPLES: usize = 32; // 40 ms minimum adjacent slice to claim continuation
 
     let n = bb.len();
     let mut out = bb.to_vec();
@@ -2249,6 +2255,9 @@ fn blank_ohfd_qrn_local(
                 any_non_finite = true;
             }
         }
+        if chunk.len() < MIN_KURTOSIS_CHUNK_SAMPLES {
+            continue;
+        }
         if !any_non_finite && complex_excess_kurtosis(chunk) < kurtosis_gate {
             continue;
         }
@@ -2262,6 +2271,14 @@ fn blank_ohfd_qrn_local(
             }
         }
     }
+
+    let has_sustained_continuation = |slice: &[Complex64], thresh: f64| -> bool {
+        if slice.len() < MIN_BOUNDARY_CONT_SAMPLES {
+            return false;
+        }
+        let above = slice.iter().filter(|v| v.norm() > thresh).count();
+        above * 2 >= slice.len()
+    };
 
     let mut i = 0usize;
     while i < n {
@@ -2279,14 +2296,23 @@ fn blank_ohfd_qrn_local(
             continue;
         }
         // If this run terminated only because it hit a 2.0 s block boundary where a sustained
-        // strong OHFD frame continues at high amplitude in the adjacent block, leave it intact.
+        // strong OHFD frame continues across the adjacent 200 ms window in `out` (already cleaned
+        // of non-finite values), leave it intact. Short QRN/FIR ringing tails (< 50% of 200 ms)
+        // never satisfy this check and are still blanked cleanly.
         let thresh_start = block_thresh[start / LOCAL_WIN_SAMPLES];
         let thresh_end = block_thresh[(end - 1) / LOCAL_WIN_SAMPLES];
         let continues_left = start > 0
             && start.is_multiple_of(LOCAL_WIN_SAMPLES)
-            && bb[start - 1].norm() > thresh_start;
-        let continues_right =
-            end < n && end.is_multiple_of(LOCAL_WIN_SAMPLES) && bb[end].norm() > thresh_end;
+            && has_sustained_continuation(
+                &out[start.saturating_sub(BOUNDARY_CONT_WIN_SAMPLES)..start],
+                thresh_start,
+            );
+        let continues_right = end < n
+            && end.is_multiple_of(LOCAL_WIN_SAMPLES)
+            && has_sustained_continuation(
+                &out[end..(end + BOUNDARY_CONT_WIN_SAMPLES).min(n)],
+                thresh_end,
+            );
         if continues_left || continues_right {
             continue;
         }
@@ -4662,5 +4688,189 @@ mod tests {
             );
             assert_eq!(hits[0].frame, spot_frame);
         }
+    }
+
+    #[test]
+    fn blank_ohfd_qrn_local_blanks_impulses_and_boundary_tails_while_preserving_burst_edges() {
+        // Deterministic complex AWGN (sigma = 0.005) spanning 10 blocks (20 s) + 24-sample tail.
+        let total_samples = 10 * 1_600 + 24;
+        let mut s = 0x51a7_beef_u64;
+        let mut next_u = || -> f64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let sigma_comp = 0.005 / 2.0_f64.sqrt();
+        let mut bb: Vec<Complex64> = (0..total_samples)
+            .map(|_| {
+                let u1 = next_u().max(1e-12);
+                let u2 = next_u();
+                let r = (-2.0 * u1.ln()).sqrt() * sigma_comp;
+                let th = TAU * u2;
+                Complex64::new(r * th.cos(), r * th.sin())
+            })
+            .collect();
+
+        // 1. Mid-block QRN impulse in block 0: [400..430) -> MUST be blanked.
+        for v in &mut bb[400..430] {
+            *v = Complex64::new(0.25, -0.15);
+        }
+        // 2. Boundary-straddling QRN crash at end of block 1 ([3170..3200)) with a 6-sample FIR
+        //    ringing tail into block 2 ([3200..3206)) -> crash in block 1 MUST STILL be blanked.
+        for v in &mut bb[3_170..3_200] {
+            *v = Complex64::new(0.25, 0.10);
+        }
+        for (k, v) in bb[3_200..3_206].iter_mut().enumerate() {
+            let decay = 0.05 * 0.85_f64.powi(k as i32);
+            *v = Complex64::new(decay, 0.0);
+        }
+        // 3. `continues_right` + `continues_left`: sustained constant-envelope burst starting
+        //    150 ms (120 samples) before block 4 boundary (6400) and ending 150 ms (120 samples)
+        //    after block 6 boundary (9600) -> BOTH leading and trailing edges MUST be preserved!
+        for v in &mut bb[6_280..9_720] {
+            *v = Complex64::new(0.12, 0.0);
+        }
+        // 4. `run_len > MAX_SPIKE_RUN_SAMPLES` (350 ms = 280 samples) inside block 7:
+        //    [11_500..11_780) -> MUST be preserved by the >240-sample run cap.
+        for v in &mut bb[11_500..11_780] {
+            *v = Complex64::new(0.12, 0.0);
+        }
+        // 5. `Inf` right before block 9 boundary (14_399) + short QRN run [14_400..14_420) ->
+        //    `Inf` must be zeroed and must NOT fool `continues_left`, so [14_400..14_420) blanks.
+        bb[14_399] = Complex64::new(f64::INFINITY, 0.0);
+        for v in &mut bb[14_400..14_420] {
+            *v = Complex64::new(0.25, 0.0);
+        }
+        // 6. Short 24-sample trailing chunk at end of buffer: inject one `NaN` (must be zeroed)
+        //    and keep finite samples untouched (no noisy kurtosis false trigger).
+        bb[total_samples - 1] = Complex64::new(f64::NAN, 0.0);
+        let finite_tail_before = bb[total_samples - 2];
+
+        let out = blank_ohfd_qrn_local(&bb, 3.5, 2.0);
+
+        assert!(
+            out[400..430].iter().all(|v| v.norm() == 0.0),
+            "mid-block QRN impulse must be blanked"
+        );
+        assert!(
+            out[3_170..3_200].iter().all(|v| v.norm() == 0.0),
+            "boundary-straddling QRN crash with short FIR tail must be blanked"
+        );
+        assert!(
+            out[6_280..6_400].iter().all(|v| v.norm() > 0.10),
+            "leading 150 ms burst edge (`continues_right`) must be preserved"
+        );
+        assert!(
+            out[9_600..9_720].iter().all(|v| v.norm() > 0.10),
+            "trailing 150 ms burst edge (`continues_left`) must be preserved"
+        );
+        assert!(
+            out[11_500..11_780].iter().all(|v| v.norm() > 0.10),
+            "350 ms (>240-sample) step edge must be preserved"
+        );
+        assert_eq!(out[14_399], Complex64::new(0.0, 0.0), "Inf must be zeroed");
+        assert!(
+            out[14_400..14_420].iter().all(|v| v.norm() == 0.0),
+            "Inf at block boundary must not disable blanking of adjacent QRN"
+        );
+        assert_eq!(
+            out[total_samples - 1],
+            Complex64::new(0.0, 0.0),
+            "NaN in short trailing chunk must be zeroed"
+        );
+        assert_eq!(
+            out[total_samples - 2],
+            finite_tail_before,
+            "finite samples in short trailing chunk must remain untouched"
+        );
+    }
+
+    #[test]
+    fn weak_ohfd30_decodes_under_heavy_impulsive_qrn_when_mitigation_enabled() {
+        // End-to-end proof that `blank_ohfd_qrn_local` actively rescues a weak OHFD30 signal under
+        // heavy `+25 dB` impulsive QRN (including crashes straddling 2.0 s block boundaries) that
+        // completely destroys decoding when `enable_qrm_mitigation` is false.
+        let ring_samples = 45 * (OHFD_BASEBAND_FS_HZ as usize);
+        let frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 0,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(20),
+            seq: 5,
+            payload: OhfdPayload::Beacon {
+                caps: 0,
+                tag: "QRN".to_owned(),
+            },
+        };
+        let mut s = 0x9988_7766_u64;
+        let mut next_u = || -> f64 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+        };
+        let sigma_comp = 0.005 / 2.0_f64.sqrt();
+        let mut bb: Vec<Complex64> = (0..ring_samples)
+            .map(|_| {
+                let u1 = next_u().max(1e-12);
+                let u2 = next_u();
+                let r = (-2.0 * u1.ln()).sqrt() * sigma_comp;
+                let th = TAU * u2;
+                Complex64::new(r * th.cos(), r * th.sin())
+            })
+            .collect();
+
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).unwrap();
+        let sig = modulate_ohfd_complex(
+            &syms,
+            OhfdTier::Ohfd30,
+            &OhfdModConfig {
+                fs_hz: OHFD_BASEBAND_FS_HZ,
+                carrier_hz: 14.0,
+                gfsk_bt: Some(1.0),
+                ..OhfdModConfig::default()
+            },
+        );
+        // Weak signal at SNR_2500 = -16 dB (SNR_800 = -11.05 dB).
+        let snr_800_db = -16.0 + 10.0 * (2500.0_f64 / 800.0).log10();
+        let amp = 0.005 * 10.0_f64.powf(snr_800_db / 20.0);
+        let s0 = 6 * (OHFD_BASEBAND_FS_HZ as usize);
+        for (i, &c) in sig.iter().enumerate() {
+            bb[s0 + i] += c * amp;
+        }
+        // Inject 18 severe +30 dB 25 ms QRN lightning crashes across the burst, including one
+        // straddling a 2.0 s block boundary (`11_185..11_205`).
+        let crash_starts = [
+            5_100, 6_600, 8_200, 9_800, 11_185, 12_900, 14_500, 16_100, 17_700, 19_300, 20_900,
+            22_500, 24_100, 25_700, 26_100, 26_500, 26_900, 27_300,
+        ];
+        for cs in crash_starts {
+            for k in 0..20 {
+                let ph = TAU * next_u();
+                bb[cs + k] += Complex64::new(0.25 * ph.cos(), 0.25 * ph.sin());
+            }
+        }
+
+        let cfg_off = OhfdRxConfig {
+            tiers: vec![OhfdTier::Ohfd30],
+            search_bw_hz: 200.0,
+            enable_qrm_mitigation: false,
+            ..OhfdRxConfig::default()
+        };
+        assert!(
+            decode_ohfd_baseband(&bb, &cfg_off).is_empty(),
+            "without QRN blanker, heavy +30 dB lightning crashes must break weak OHFD30 decode"
+        );
+
+        let cfg_on = OhfdRxConfig {
+            tiers: vec![OhfdTier::Ohfd30],
+            search_bw_hz: 200.0,
+            enable_qrm_mitigation: true,
+            ..OhfdRxConfig::default()
+        };
+        let hits = decode_ohfd_baseband(&bb, &cfg_on);
+        assert_eq!(
+            hits.len(),
+            1,
+            "localized QRN blanker must rescue weak -16 dB OHFD30 under +30 dB lightning crashes"
+        );
+        assert_eq!(hits[0].frame, frame);
     }
 }

@@ -254,7 +254,7 @@ class OhfApiClient:
                     obj = json.loads(line.decode("utf-8"))
                 except Exception:
                     continue
-                if "ok" in obj:
+                if "ok" in obj and ("event" not in obj or obj.get("event") == "LINK_STATUS"):
                     self._resp_q.put(obj)
                 else:
                     self.events.put(obj)

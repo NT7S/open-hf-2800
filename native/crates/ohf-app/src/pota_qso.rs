@@ -34,14 +34,22 @@ pub fn same_base_callsign(a: &str, b: &str) -> bool {
     !ba.is_empty() && ba.eq_ignore_ascii_case(bb)
 }
 
-/// Normalize a station callsign matching `CallsignAddress::format_call()`: uppercase, trimming
-/// whitespace, and stripping ONLY a `-0` SSID (keeping `-1`..`-15` distinct so dual-rig SSIDs
-/// like `NT7S` and `NT7S-1` are recognized as separate stations).
+/// Normalize a station callsign matching `CallsignAddress::parse()` / `format_call()`:
+/// uppercase, trimming whitespace, stripping `-0`/`-00`, and normalizing leading-zero numeric
+/// SSIDs `1..=15` (`NT7S-01` -> `NT7S-1`) while keeping distinct non-zero SSIDs separate so
+/// dual-rig SSIDs like `NT7S` and `NT7S-1` are recognized as separate stations.
 pub fn normalize_station_callsign(call: &str) -> String {
     let up = call.trim().to_ascii_uppercase();
     if let Some((base, ssid)) = up.rsplit_once('-') {
-        if !base.is_empty() && ssid == "0" {
-            return base.to_owned();
+        if !base.is_empty() && !ssid.is_empty() && ssid.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = ssid.parse::<u8>() {
+                if n == 0 {
+                    return base.to_owned();
+                }
+                if n <= 15 {
+                    return format!("{base}-{n}");
+                }
+            }
         }
     }
     up
@@ -935,7 +943,7 @@ impl PotaQsoState {
         if let Some(pos) = self
             .pileup
             .iter()
-            .position(|e| same_base_callsign(&e.call, &entry.call))
+            .position(|e| same_station_callsign(&e.call, &entry.call))
         {
             self.pileup.remove(pos);
         }
@@ -946,17 +954,17 @@ impl PotaQsoState {
     }
 
     pub fn remove_from_pileup(&mut self, call: &str) {
-        self.pileup.retain(|e| !same_base_callsign(&e.call, call));
+        self.pileup.retain(|e| !same_station_callsign(&e.call, call));
     }
 
     pub fn next_pileup_excluding(&self, exclude_call: &str) -> Option<&PileupEntry> {
         self.pileup
             .iter()
-            .find(|e| !same_base_callsign(&e.call, exclude_call) && !e.is_dupe)
+            .find(|e| !same_station_callsign(&e.call, exclude_call) && !e.is_dupe)
             .or_else(|| {
                 self.pileup
                     .iter()
-                    .find(|e| !same_base_callsign(&e.call, exclude_call))
+                    .find(|e| !same_station_callsign(&e.call, exclude_call))
             })
     }
 
@@ -1256,7 +1264,8 @@ mod tests {
         assert_eq!(blank_stats.target_qsos, 10);
         assert!(!blank_stats.activated);
 
-        // Grok PR #176 P2-3: Pileup upsert/remove must key by base callsign (ignoring SSID).
+        // PR #179: Pileup upsert/remove keys by normalized station callsign (`-0`/`-00` stripped,
+        // non-zero SSIDs `-1..=15` kept distinct so dual-rig/multi-op SSIDs coexist cleanly).
         let mut pstate = PotaQsoState::default();
         let mk_entry = |call: &str| PileupEntry {
             call: call.into(),
@@ -1274,11 +1283,16 @@ mod tests {
             message_preview: String::new(),
         };
         pstate.upsert_pileup(mk_entry("K7POTA"));
+        pstate.upsert_pileup(mk_entry("K7POTA-0"));
+        assert_eq!(pstate.pileup.len(), 1, "bare call and -0 must deduplicate to one pileup row");
         pstate.upsert_pileup(mk_entry("K7POTA-1"));
-        assert_eq!(pstate.pileup.len(), 1, "SSID variants must deduplicate to one pileup row");
-        assert_eq!(pstate.pileup[0].call, "K7POTA-1", "latest full call must be preserved for TX");
+        assert_eq!(pstate.pileup.len(), 2, "distinct non-zero SSID must keep its own pileup row");
+        assert_eq!(pstate.pileup[0].call, "K7POTA-1", "latest call must be at front");
         pstate.remove_from_pileup("K7POTA");
-        assert!(pstate.pileup.is_empty(), "removing base call must clear SSID pileup row");
+        assert_eq!(pstate.pileup.len(), 1, "removing bare call must leave distinct -1 SSID row");
+        assert_eq!(pstate.pileup[0].call, "K7POTA-1");
+        pstate.remove_from_pileup("K7POTA-01");
+        assert!(pstate.pileup.is_empty(), "removing normalized -01 must clear -1 row");
 
         // Grok PR #176 P1-2 & P3-4: Default Casual mode uses UTF-8 and Quick-ACK OFF; POTA enables both.
         let def_cfg = PotaQsoConfig::default();
@@ -1383,5 +1397,48 @@ mod tests {
             .expect("no-dial Schema 0 fallback");
         assert_eq!(s3, 0);
         assert_eq!(p3["kind"], "beacon");
+    }
+
+    #[test]
+    fn station_callsign_normalization_and_ssid_pileup_isolation() {
+        assert_eq!(normalize_station_callsign(" nt7s-0 "), "NT7S");
+        assert_eq!(normalize_station_callsign("NT7S-00"), "NT7S");
+        assert_eq!(normalize_station_callsign("nt7s-01"), "NT7S-1");
+        assert_eq!(normalize_station_callsign("NT7S-10"), "NT7S-10");
+        assert_eq!(normalize_station_callsign("w1aw/p"), "W1AW/P");
+        assert_eq!(normalize_station_callsign("ve3/nt7s-01"), "VE3/NT7S-1");
+        assert!(same_station_callsign("NT7S", "nt7s-00"));
+        assert!(same_station_callsign("NT7S-1", "NT7S-01"));
+        assert!(!same_station_callsign("NT7S", "NT7S-1"));
+        assert!(!same_station_callsign("W1AW-1", "W1AW-2"));
+
+        let mk = |call: &str| PileupEntry {
+            call: call.to_owned(),
+            grid: "CN85".to_owned(),
+            sig: String::new(),
+            sig_info: String::new(),
+            carrier_hz: 1150.0,
+            snr_db: 10.0,
+            their_snr_db: None,
+            stage: "CQ".to_owned(),
+            rec_gear: String::new(),
+            last_heard: Utc::now(),
+            addressed_to_us: false,
+            is_dupe: false,
+            message_preview: "CQ".to_owned(),
+        };
+        let mut st = PotaQsoState::default();
+        st.upsert_pileup(mk("W1AW-1"));
+        st.upsert_pileup(mk("W1AW-2"));
+        assert_eq!(st.pileup.len(), 2, "distinct SSIDs must coexist in pileup");
+        assert_eq!(
+            st.next_pileup_excluding("W1AW-1").map(|e| e.call.as_str()),
+            Some("W1AW-2")
+        );
+        st.upsert_pileup(mk("W1AW-01"));
+        assert_eq!(st.pileup.len(), 2, "W1AW-01 deduplicates against W1AW-1");
+        st.remove_from_pileup("W1AW-1");
+        assert_eq!(st.pileup.len(), 1);
+        assert_eq!(st.pileup[0].call, "W1AW-2");
     }
 }

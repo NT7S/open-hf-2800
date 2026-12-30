@@ -2377,7 +2377,7 @@ impl OhfGuiApp {
         let next_pileup_exists = !tu_target_call.is_empty()
             && pileup
                 .iter()
-                .any(|p| !ohf_app::same_base_callsign(&p.call, &tu_target_call));
+                .any(|p| !ohf_app::same_station_callsign(&p.call, &tu_target_call));
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
@@ -2796,7 +2796,7 @@ impl OhfGuiApp {
                                         self.qso_grid = hst.grid.clone();
                                         self.qso_rst_sent = format!("{:+.0}", hst.snr_db);
                                         if let Some(pe) = pileup.iter().find(|p| {
-                                            ohf_app::same_base_callsign(&p.call, &hst.callsign)
+                                            ohf_app::same_station_callsign(&p.call, &hst.callsign)
                                         }) {
                                             self.qso_their_sig = pe.sig.clone();
                                             self.qso_their_sig_info = pe.sig_info.clone();
@@ -2870,7 +2870,7 @@ impl OhfGuiApp {
                                         self.qso_rst_sent = format!("{s:+.0}");
                                     }
                                     if let Some(pe) = pileup.iter().find(|p| {
-                                        ohf_app::same_base_callsign(&p.call, &item.src)
+                                        ohf_app::same_station_callsign(&p.call, &item.src)
                                     }) {
                                         self.qso_grid = pe.grid.clone();
                                         self.qso_their_sig = pe.sig.clone();

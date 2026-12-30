@@ -1306,6 +1306,64 @@ def test_abort_and_cancel_emit_dgram_ack_false_pr176() -> None:
     print("[PASS] PR #176 P2-4: Python abort/cancel_pending_dgrams/cancel_pending_tx/clear_tx_queue emit ok=False + history")
 
 
+def test_api_clients_route_dgram_ack_and_status_replies_pr179() -> None:
+    """PR #179 P1-1 / P2-2: L2ApiClient & OhfApiClient route DGRAM_ACK (with ok) to events and STATUS (with event=LINK_STATUS + ok) to resp_q."""
+    import json
+    import socket
+    import threading
+    from open_hf_l2.api_server import L2ApiClient
+    from ohf_qsl import OhfApiClient
+
+    for label, client_cls in (("L2ApiClient", L2ApiClient), ("OhfApiClient", OhfApiClient)):
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+
+        def _serve(sock: socket.socket = srv_sock) -> None:
+            conn, _ = sock.accept()
+            with conn:
+                f = conn.makefile("rwb", buffering=0)
+                # Request 1: DGRAM_TX -> send DGRAM_ACK (ok:true & ok:false) + unsolicited LINK_STATUS, then DGRAM_TX reply.
+                req1 = f.readline()
+                if req1:
+                    for msg in (
+                        {"event": "DGRAM_ACK", "src": "W1AW", "ack_seq": 7, "ok": True},
+                        {"event": "DGRAM_ACK", "src": "W1AW", "ack_seq": 8, "ok": False},
+                        {"event": "LINK_STATUS", "state": "IDLE", "callsign": "NT7S"},
+                        {"ok": True, "cmd": "DGRAM_TX", "seq": 7},
+                    ):
+                        f.write((json.dumps(msg) + "\n").encode("utf-8"))
+                # Request 2: STATUS -> reply carrying BOTH ok=True and event=LINK_STATUS.
+                req2 = f.readline()
+                if req2:
+                    msg = {"ok": True, "event": "LINK_STATUS", "state": "IDLE", "callsign": "NT7S"}
+                    f.write((json.dumps(msg) + "\n").encode("utf-8"))
+            sock.close()
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        cli = client_cls("127.0.0.1", port)
+        try:
+            r1 = cli.send_cmd({"cmd": "DGRAM_TX", "dst": "W1AW", "data_b64": "QQ=="}, timeout=2.0)
+            assert r1.get("ok") is True and r1.get("cmd") == "DGRAM_TX" and r1.get("seq") == 7, (label, r1)
+            r2 = cli.send_cmd({"cmd": "STATUS"}, timeout=2.0)
+            assert r2.get("ok") is True and r2.get("event") == "LINK_STATUS" and r2.get("callsign") == "NT7S", (label, r2)
+            evs = []
+            while len(evs) < 3:
+                evs.append(cli.events.get(timeout=1.0))
+            assert [(e.get("event"), e.get("ok")) for e in evs] == [
+                ("DGRAM_ACK", True),
+                ("DGRAM_ACK", False),
+                ("LINK_STATUS", None),
+            ], (label, evs)
+        finally:
+            cli.close()
+            t.join(timeout=2.0)
+    print("[PASS] PR #179 P2-2: L2ApiClient & OhfApiClient route DGRAM_ACK to events and STATUS to resp_q")
+
+
 if __name__ == "__main__":
     test_req_bool_is_strict()
     test_set_ignore_busy_rejects_non_boolean_enabled()
@@ -1329,4 +1387,5 @@ if __name__ == "__main__":
     test_probe_rx_audio_reports_rail_clip_from_raw_blocks_pr92()
     test_busy_squelched_rx_below_floor_with_codec_hum_never_trips_issue_140()
     test_abort_and_cancel_emit_dgram_ack_false_pr176()
+    test_api_clients_route_dgram_ack_and_status_replies_pr179()
     print("[PASS] All M3 review hardening tests passed!")
