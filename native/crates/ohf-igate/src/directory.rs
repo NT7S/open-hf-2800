@@ -8,7 +8,7 @@
 //! read strictly from the environment (`OHF_DIRECTORY_TOKEN`) and never logged.
 
 use std::collections::VecDeque;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -223,6 +223,11 @@ impl Default for DirectoryConfig {
 /// Transport abstraction for HTTP/HTTPS POST JSON requests (enables deterministic offline tests).
 pub trait HttpPostTransport: Send {
     fn post_json(&mut self, url: &str, body_json: &str) -> Result<(), String>;
+
+    /// POST JSON and return the UTF-8 response body (capped at 64 KiB).
+    fn post_json_response(&mut self, url: &str, body_json: &str) -> Result<String, String> {
+        self.post_json(url, body_json).map(|()| String::new())
+    }
 }
 
 fn find_curl_binary() -> PathBuf {
@@ -259,6 +264,10 @@ impl CurlHttpPostTransport {
 
 impl HttpPostTransport for CurlHttpPostTransport {
     fn post_json(&mut self, url: &str, body_json: &str) -> Result<(), String> {
+        self.post_json_response(url, body_json).map(|_| ())
+    }
+
+    fn post_json_response(&mut self, url: &str, body_json: &str) -> Result<String, String> {
         if url.chars().any(|c| c.is_ascii_control() || c.is_whitespace()) {
             return Err("directory URL must not contain whitespace or control characters".to_owned());
         }
@@ -270,7 +279,6 @@ impl HttpPostTransport for CurlHttpPostTransport {
         let mut child = Command::new(&curl)
             .args([
                 "-sS",
-                "-f",
                 "-X",
                 "POST",
                 "--proto",
@@ -285,29 +293,69 @@ impl HttpPostTransport for CurlHttpPostTransport {
                 &self.user_agent,
                 "--data-binary",
                 "@-",
+                "-w",
+                "\n%{http_code}",
                 "--",
                 url,
             ])
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to run {}: {e}", curl.display()))?;
         if let Some(mut stdin) = child.stdin.take() {
-            // Ignore BrokenPipe so wait_with_output() always reaps curl and surfaces stderr.
+            // Ignore BrokenPipe so wait() always reaps curl and surfaces stderr.
             let _ = stdin.write_all(body_json.as_bytes());
         }
-        let out = child
-            .wait_with_output()
+        // Drain stdout (64 KiB + 16 B for status trailer) and stderr (8 KiB) concurrently so a
+        // verbose stderr stream can never deadlock against a synchronous stdout read (M2).
+        const MAX_STDOUT_BYTES: u64 = 65_552;
+        const MAX_STDERR_BYTES: u64 = 8_192;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let (stdout_buf, stderr_buf) = thread::scope(|s| {
+            let err_handle = s.spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(err) = stderr_pipe {
+                    let _ = err.take(MAX_STDERR_BYTES).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let mut out_buf = Vec::new();
+            if let Some(out) = stdout_pipe {
+                let _ = out.take(MAX_STDOUT_BYTES + 1).read_to_end(&mut out_buf);
+            }
+            let err_buf = err_handle.join().unwrap_or_default();
+            (out_buf, err_buf)
+        });
+        let status = child
+            .wait()
             .map_err(|e| format!("curl wait failed: {e}"))?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            Err(if err.is_empty() {
-                format!("curl exited with {}", out.status)
+        if (stdout_buf.len() as u64) > MAX_STDOUT_BYTES {
+            return Err("directory response exceeded 64 KiB size cap".to_owned());
+        }
+        if !status.success() {
+            let err = String::from_utf8_lossy(&stderr_buf).trim().to_owned();
+            return Err(if err.is_empty() {
+                format!("curl exited with {status}")
             } else {
                 err
+            });
+        }
+        let raw = String::from_utf8_lossy(&stdout_buf);
+        let (body, code_str) = raw.rsplit_once('\n').unwrap_or(("", raw.trim()));
+        let http_code: u16 = code_str.trim().parse().unwrap_or(0);
+        if (200..300).contains(&http_code) {
+            Ok(body.to_owned())
+        } else {
+            let api_err = serde_json::from_str::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_owned));
+            Err(match api_err {
+                Some(msg) if !msg.trim().is_empty() => {
+                    format!("HTTP {http_code}: {}", msg.trim())
+                }
+                _ => format!("HTTP {http_code}"),
             })
         }
     }
@@ -645,6 +693,17 @@ pub fn format_directory_spot(
     rx_call: &str,
     rx_grid: &str,
 ) -> Option<Value> {
+    format_directory_spot_with_token(ev, rx_call, rx_grid, None)
+}
+
+/// Build the `POST /api/v1/spot` JSON payload, optionally attaching the station ownership
+/// `token` (`OHF_DIRECTORY_TOKEN`) for cryptographic dual-stack / roaming skimmer authentication.
+pub fn format_directory_spot_with_token(
+    ev: &OhfdDecodeEvent,
+    rx_call: &str,
+    rx_grid: &str,
+    token: Option<&str>,
+) -> Option<Value> {
     let freq_hz = ev
         .rf_freq_hz
         .filter(|f| f.is_finite() && (1_800_000.0..=71_000_000.0).contains(f))?
@@ -688,7 +747,154 @@ pub fn format_directory_spot(
     obj.insert("freq_hz".into(), json!(freq_hz));
     obj.insert("snr_db".into(), json!((ev.snr_2500_db * 10.0).round() / 10.0));
     obj.insert("ts_utc".into(), json!(ev.ts_utc));
+    if let Some(tok) = token {
+        let t = tok.trim();
+        if t.len() >= 8 && t.len() <= 128 {
+            obj.insert("token".into(), json!(t));
+        }
+    }
     Some(Value::Object(obj))
+}
+
+/// Leased closed-loop RF Spot-ACK item returned by `POST /api/v1/ack/claim`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpotAckItem {
+    pub id: u64,
+    pub target_call: String,
+    /// Schema 7.0 3-bit reason code; gateway only accepts ACK outcomes `4..=7`
+    /// (`4=SPOT_OK`, `5=SPOT_REJECTED`, `6=CHECKIN_OK`, `7=EMCOMM_ACK`).
+    pub reason: u8,
+    pub reason_label: String,
+    pub band: String,
+    pub reference: Option<String>,
+    pub expires_ts: u64,
+    pub lease_until_ts: u64,
+}
+
+/// Validate a directory base URL (HTTPS required for non-loopback; no userinfo/query/fragments).
+pub fn validate_directory_base_url(raw: &str) -> Result<String, String> {
+    normalize_base_url(raw)
+}
+
+/// Claim at most one pending closed-loop Spot-ACK from `POST <base_url>/api/v1/ack/claim`
+/// for `band`, strictly authenticating with `OHF_DIRECTORY_TOKEN` and validating every
+/// returned RF field before returning it to the transmitter.
+pub fn claim_spot_ack(
+    transport: &mut dyn HttpPostTransport,
+    base_url: &str,
+    callsign: &str,
+    token: &str,
+    band: &str,
+) -> Result<Option<SpotAckItem>, String> {
+    let base = normalize_base_url(base_url)?;
+    let url = format!("{base}/api/v1/ack/claim");
+    let body = json!({
+        "callsign": callsign.trim().to_ascii_uppercase(),
+        "token": token.trim(),
+        "band": band.trim().to_ascii_lowercase(),
+    })
+    .to_string();
+    let resp_str = transport.post_json_response(&url, &body)?;
+    let v: Value = serde_json::from_str(&resp_str)
+        .map_err(|e| format!("invalid JSON from /api/v1/ack/claim: {e}"))?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("claim rejected");
+        return Err(err.to_owned());
+    }
+    let Some(ack_obj) = v.get("ack").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let id = ack_obj
+        .get("id")
+        .and_then(Value::as_u64)
+        .filter(|&x| x > 0)
+        .ok_or_else(|| "ack claim missing valid id".to_owned())?;
+    let target_call = ack_obj
+        .get("target_call")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 6
+                && s != "N0CALL"
+                && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                && s.bytes().any(|b| b.is_ascii_digit())
+                && s.bytes().any(|b| b.is_ascii_uppercase())
+        })
+        .ok_or_else(|| "ack claim returned invalid Schema 7.0 target_call".to_owned())?;
+    let reason = ack_obj
+        .get("reason")
+        .and_then(Value::as_u64)
+        .and_then(|r| u8::try_from(r).ok())
+        .filter(|&r| (4..=7).contains(&r))
+        .ok_or_else(|| "ack claim returned unsupported Schema 7.0 reason (expected 4..=7)".to_owned())?;
+    let ack_band = ack_obj
+        .get("band")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if ack_band != band.trim().to_ascii_lowercase() {
+        return Err(format!(
+            "ack claim band mismatch: requested '{}', server returned '{}'",
+            band, ack_band
+        ));
+    }
+    let reason_label = ack_obj
+        .get("reason_label")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    let reference = ack_obj
+        .get("reference")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let expires_ts = ack_obj.get("expires_ts").and_then(Value::as_u64).unwrap_or(0);
+    let lease_until_ts = ack_obj
+        .get("lease_until_ts")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(Some(SpotAckItem {
+        id,
+        target_call,
+        reason,
+        reason_label,
+        band: ack_band,
+        reference,
+        expires_ts,
+        lease_until_ts,
+    }))
+}
+
+/// Report transmission outcome (`"sent"`, `"failed"`, or `"skipped"`) to `POST <base_url>/api/v1/ack/complete`.
+pub fn complete_spot_ack(
+    transport: &mut dyn HttpPostTransport,
+    base_url: &str,
+    callsign: &str,
+    token: &str,
+    ack_id: u64,
+    outcome: &str,
+    detail: Option<&str>,
+) -> Result<(), String> {
+    let base = normalize_base_url(base_url)?;
+    let url = format!("{base}/api/v1/ack/complete");
+    let mut obj = Map::new();
+    obj.insert("callsign".into(), json!(callsign.trim().to_ascii_uppercase()));
+    obj.insert("token".into(), json!(token.trim()));
+    obj.insert("ack_id".into(), json!(ack_id));
+    obj.insert("outcome".into(), json!(outcome));
+    if let Some(d) = detail {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            let capped: String = trimmed.chars().take(160).collect();
+            obj.insert("detail".into(), json!(capped));
+        }
+    }
+    let body = Value::Object(obj).to_string();
+    transport.post_json(&url, &body)
 }
 
 enum DirMsg {
@@ -922,8 +1128,12 @@ impl OhfdDirectoryClient {
                                 continue;
                             }
                             let call = resolve_call(&cfg);
-                            let Some(payload) = format_directory_spot(&ev, &call, &cfg.rx_grid)
-                            else {
+                            let Some(payload) = format_directory_spot_with_token(
+                                &ev,
+                                &call,
+                                &cfg.rx_grid,
+                                cfg.token.as_deref(),
+                            ) else {
                                 continue;
                             };
                             let now_s = Instant::now();
@@ -1472,5 +1682,121 @@ mod tests {
             count += 1;
         }
         assert!(count >= 1, "expected queued items to drain before stopping");
+    }
+
+    #[test]
+    fn format_directory_spot_with_token_attaches_valid_token_only() {
+        let ev = sample_weather_event();
+        let no_tok = format_directory_spot(&ev, "NT7S", "CN85kc").unwrap();
+        assert!(no_tok.get("token").is_none());
+
+        let with_tok =
+            format_directory_spot_with_token(&ev, "NT7S", "CN85kc", Some("secret-token-1234"))
+                .unwrap();
+        assert_eq!(with_tok["token"], json!("secret-token-1234"));
+
+        let short_tok =
+            format_directory_spot_with_token(&ev, "NT7S", "CN85kc", Some("short")).unwrap();
+        assert!(short_tok.get("token").is_none());
+    }
+
+    #[test]
+    fn claim_and_complete_spot_ack_validate_fields_strictly() {
+        struct CannedTransport {
+            response: String,
+            last_url: String,
+            last_body: String,
+        }
+        impl HttpPostTransport for CannedTransport {
+            fn post_json(&mut self, url: &str, body_json: &str) -> Result<(), String> {
+                self.last_url = url.to_owned();
+                self.last_body = body_json.to_owned();
+                Ok(())
+            }
+            fn post_json_response(&mut self, url: &str, body_json: &str) -> Result<String, String> {
+                self.last_url = url.to_owned();
+                self.last_body = body_json.to_owned();
+                Ok(self.response.clone())
+            }
+        }
+
+        // 1) Valid SPOT_OK claim
+        let mut tr = CannedTransport {
+            response: json!({
+                "ok": true,
+                "ack": {
+                    "id": 42,
+                    "target_call": "NT7S",
+                    "reason": 4,
+                    "reason_label": "SPOT_OK",
+                    "band": "20m",
+                    "reference": "US-3186",
+                    "expires_ts": 2000,
+                    "lease_until_ts": 1900
+                }
+            })
+            .to_string(),
+            last_url: String::new(),
+            last_body: String::new(),
+        };
+        let item = claim_spot_ack(&mut tr, "https://ohfd.org", "K7GW", "tok-12345678", "20m")
+            .unwrap()
+            .expect("expected valid ack");
+        assert_eq!(item.id, 42);
+        assert_eq!(item.target_call, "NT7S");
+        assert_eq!(item.reason, 4);
+        assert_eq!(tr.last_url, "https://ohfd.org/api/v1/ack/claim");
+
+        // 2) Reject non-ACK reason code (0=QSO_REQ)
+        tr.response = json!({
+            "ok": true,
+            "ack": { "id": 43, "target_call": "NT7S", "reason": 0, "band": "20m" }
+        })
+        .to_string();
+        assert!(claim_spot_ack(&mut tr, "https://ohfd.org", "K7GW", "tok-12345678", "20m").is_err());
+
+        // 3) Reject band mismatch (40m returned when 20m requested)
+        tr.response = json!({
+            "ok": true,
+            "ack": { "id": 44, "target_call": "NT7S", "reason": 4, "band": "40m" }
+        })
+        .to_string();
+        assert!(claim_spot_ack(&mut tr, "https://ohfd.org", "K7GW", "tok-12345678", "20m").is_err());
+
+        // 3b) Reject all-digits and placeholder N0CALL target_call (L2)
+        for bad_target in ["123456", "N0CALL", "TOOLONG7"] {
+            tr.response = json!({
+                "ok": true,
+                "ack": { "id": 45, "target_call": bad_target, "reason": 4, "band": "20m" }
+            })
+            .to_string();
+            assert!(
+                claim_spot_ack(&mut tr, "https://ohfd.org", "K7GW", "tok-12345678", "20m").is_err(),
+                "must reject invalid target_call {bad_target}"
+            );
+        }
+
+        // 4) Empty queue returns Ok(None)
+        tr.response = json!({ "ok": true, "ack": null }).to_string();
+        assert_eq!(
+            claim_spot_ack(&mut tr, "https://ohfd.org", "K7GW", "tok-12345678", "20m").unwrap(),
+            None
+        );
+
+        // 5) Complete POSTs expected payload
+        complete_spot_ack(
+            &mut tr,
+            "https://ohfd.org",
+            "K7GW",
+            "tok-12345678",
+            42,
+            "sent",
+            Some("ok"),
+        )
+        .unwrap();
+        assert_eq!(tr.last_url, "https://ohfd.org/api/v1/ack/complete");
+        let parsed: Value = serde_json::from_str(&tr.last_body).unwrap();
+        assert_eq!(parsed["ack_id"], json!(42));
+        assert_eq!(parsed["outcome"], json!("sent"));
     }
 }

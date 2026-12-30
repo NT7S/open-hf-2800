@@ -21,11 +21,13 @@ pub use aprs::{
     AprsIsTransport, TcpAprsIsTransport, DEFAULT_APRS_HOST, DEFAULT_APRS_PORT,
 };
 pub use directory::{
-    canonical_ohfd_band_for_rx_freq, format_directory_heartbeat, format_directory_spot,
-    format_directory_telemetry, is_canonical_ohfd_rx_freq, is_canonical_ohfd_spot_rf_freq,
-    is_public_directory_url, CurlHttpPostTransport, DialFreqSourceFn, DialsFreqSourceFn,
-    DirectoryCallsignSourceFn, DirectoryConfig, HttpPostTransport, OhfdDirectoryClient, CANONICAL_OHFD_DIALS_HZ,
-    DEFAULT_DIRECTORY_HEARTBEAT_SEC, OHFD_CANONICAL_AUDIO_CENTER_HZ, OHFD_DIAL_MATCH_TOLERANCE_HZ,
+    canonical_ohfd_band_for_rx_freq, claim_spot_ack, complete_spot_ack, format_directory_heartbeat,
+    format_directory_spot, format_directory_spot_with_token, format_directory_telemetry,
+    is_canonical_ohfd_rx_freq, is_canonical_ohfd_spot_rf_freq, is_public_directory_url,
+    validate_directory_base_url, CurlHttpPostTransport, DialFreqSourceFn, DialsFreqSourceFn,
+    DirectoryCallsignSourceFn, DirectoryConfig, HttpPostTransport, OhfdDirectoryClient,
+    SpotAckItem, CANONICAL_OHFD_DIALS_HZ, DEFAULT_DIRECTORY_HEARTBEAT_SEC,
+    OHFD_CANONICAL_AUDIO_CENTER_HZ, OHFD_DIAL_MATCH_TOLERANCE_HZ,
 };
 pub use fanout::{
     CallsignSourceFn, IgateConfig, IgateEventSink, IgateStatsSnapshot, OhfIgate, PskForwardFn,

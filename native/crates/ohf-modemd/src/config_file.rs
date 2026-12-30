@@ -107,6 +107,9 @@ pub(crate) struct DaemonFileConfig {
     pub ohfd_directory_url: Option<String>,
     pub ohfd_directory_web_url: Option<String>,
     pub ohfd_directory_no_spots: Option<bool>,
+    pub ohfd_ack_gateway: Option<bool>,
+    pub ohfd_ack_max_per_hour: Option<u32>,
+    pub ohfd_ack_tx_backoff_db: Option<f64>,
 
     // ML telemetry & policy modes
     pub ml_telemetry_enabled: Option<bool>,
@@ -750,6 +753,24 @@ fn apply_file_config(
         if !is_cli_set(matches, "directory_no_spots") {
             if let Some(v) = cfg.ohfd_directory_no_spots {
                 cli.directory_no_spots = v;
+            }
+        }
+    }
+    if !is_cli_pair_set(matches, "ohfd_ack_gateway", "no_ohfd_ack_gateway") {
+        if let Some(v) = cfg.ohfd_ack_gateway {
+            cli.ohfd_ack_gateway = v;
+            cli.no_ohfd_ack_gateway = !v;
+        }
+    }
+    if !is_cli_set(matches, "ohfd_ack_max_per_hour") {
+        if let Some(v) = cfg.ohfd_ack_max_per_hour {
+            cli.ohfd_ack_max_per_hour = v;
+        }
+    }
+    if !is_cli_set(matches, "ohfd_ack_tx_backoff_db") {
+        if let Some(v) = cfg.ohfd_ack_tx_backoff_db {
+            if v.is_finite() {
+                cli.ohfd_ack_tx_backoff_db = v;
             }
         }
     }
