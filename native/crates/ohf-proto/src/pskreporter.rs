@@ -87,8 +87,60 @@ pub fn extract_base_call(raw: &str) -> Option<(String, String)> {
 }
 
 /// Check that a base callsign (without `-SSID`) looks like a real amateur station callsign:
-/// 3–11 chars from `[0-9A-Z/]`, at least one digit and one letter, no leading/trailing/double
-/// slashes, and not the default placeholder `N0CALL`.
+/// Returns `true` iff `seg` matches strict ITU Article 19 amateur callsign syntax:
+/// prefix (`[A-Z]{1,2}` | `[0-9][A-Z]{1,2}` | `[A-Z][0-9]`) + `1..=4` digits + `1..=5` letters.
+/// Rejects random OSD/CRC false-decode garbage like `RGT9IW5P` (3-letter prefix or interleaved digits).
+fn is_itu_core_callsign(seg: &str) -> bool {
+    let b = seg.as_bytes();
+    if b.len() < 3
+        || b.len() > 11
+        || !b
+            .iter()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+    {
+        return false;
+    }
+    for plen in [1usize, 2, 3] {
+        if plen >= b.len() {
+            continue;
+        }
+        let prefix_ok = match plen {
+            1 => b[0].is_ascii_uppercase(),
+            2 => {
+                (b[0].is_ascii_uppercase() && b[1].is_ascii_uppercase())
+                    || (b[0].is_ascii_digit() && b[1].is_ascii_uppercase())
+                    || (b[0].is_ascii_uppercase() && b[1].is_ascii_digit())
+            }
+            3 => b[0].is_ascii_digit() && b[1].is_ascii_uppercase() && b[2].is_ascii_uppercase(),
+            _ => false,
+        };
+        if !prefix_ok {
+            continue;
+        }
+        let mut i = plen;
+        let d_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        let d_len = i - d_start;
+        if !(1..=4).contains(&d_len) {
+            continue;
+        }
+        let s_start = i;
+        while i < b.len() && b[i].is_ascii_uppercase() {
+            i += 1;
+        }
+        let s_len = i - s_start;
+        if i == b.len() && (1..=5).contains(&s_len) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `base_call` (uppercase, without `-SSID`) matches a valid ITU amateur
+/// callsign (including optional `/prefix` or `/portable` modifiers, max 2 slashes) and is not a
+/// placeholder (`N0CALL`).
 pub fn is_valid_callsign(base_call: &str) -> bool {
     let len = base_call.len();
     if !(3..=11).contains(&len) {
@@ -100,17 +152,29 @@ pub fn is_valid_callsign(base_call: &str) -> bool {
     if base_call.starts_with('/') || base_call.ends_with('/') || base_call.contains("//") {
         return false;
     }
-    let mut has_alpha = false;
-    let mut has_digit = false;
-    for b in base_call.bytes() {
-        match b {
-            b'A'..=b'Z' => has_alpha = true,
-            b'0'..=b'9' => has_digit = true,
-            b'/' => {}
-            _ => return false,
+    let parts: Vec<&str> = base_call.split('/').collect();
+    if parts.is_empty() || parts.len() > 3 {
+        return false;
+    }
+    let mut has_itu_core = false;
+    for part in parts {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
+            return false;
+        }
+        if part.eq_ignore_ascii_case("N0CALL") {
+            return false;
+        }
+        if is_itu_core_callsign(part) {
+            has_itu_core = true;
+        } else if part.len() > 5 {
+            return false;
         }
     }
-    has_alpha && has_digit
+    has_itu_core
 }
 
 /// Return the normalized base callsign (without `-SSID`) if `raw` is a valid station callsign
@@ -170,11 +234,41 @@ mod tests {
         assert_eq!(normalized_station_callsign("nt7s-7").as_deref(), Some("NT7S"));
         assert_eq!(normalized_station_callsign("VE3/W1AW/P-1").as_deref(), Some("VE3/W1AW/P"));
         assert_eq!(normalized_station_callsign("W1AW/7-0").as_deref(), Some("W1AW/7"));
+        for good in [
+            "NT7S",
+            "S53M",
+            "D4C",
+            "3DA0RU",
+            "2E0ABC",
+            "4U1UN",
+            "9A1A",
+            "VK100ANZAC",
+            "OK1HRA",
+            "GM0DYU",
+            "HB9BRJ",
+            "JN1OLJ",
+            "ZL1BCK",
+            "SM7RME",
+            "M9IAN",
+            "VE7/NT7S/P",
+            "VP2E/W1AW",
+        ] {
+            assert!(is_valid_callsign(good), "{good} must be accepted");
+        }
         for bad in [
             "",
             "N0CALL",
             "n0call-7",
             "N0CALL-0",
+            "N0CALL/P",
+            "VE7/N0CALL",
+            "RGT9IW5P",
+            "RGT9IW5P-15",
+            "ABCD1234",
+            "K7V6",
+            "W7P422",
+            "999999",
+            "P/M",
             "CQ",
             "TEST",
             "ALL",
@@ -184,6 +278,7 @@ mod tests {
             "K5PO-99",
             "NT7S/P/",
             "/NT7S",
+            "NT7S/P/M/Q",
         ] {
             assert_eq!(
                 normalized_station_callsign(bad),
