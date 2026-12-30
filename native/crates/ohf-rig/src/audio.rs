@@ -203,7 +203,7 @@ pub fn probe_audio_devices() -> Result<(Vec<AudioDeviceInfo>, Vec<AudioDeviceInf
 enum AudioTarget {
     Cpal(Device),
     #[cfg(target_os = "linux")]
-    AlsaPipeWire {
+    AlsaDirect {
         pcm_name: String,
     },
 }
@@ -214,10 +214,11 @@ fn resolve_audio_target(
     is_input: bool,
 ) -> Result<AudioTarget, AudioError> {
     // Tests only: open a raw ALSA PCM by name (e.g. `alsa-pcm:null`, which needs no hardware and
-    // is not listed by cpal) through the same direct-ALSA path PipeWire nodes use.
+    // is not listed by cpal) through the same direct-ALSA path used for PipeWire nodes and
+    // explicit ALSA PCM selectors.
     #[cfg(all(test, target_os = "linux"))]
     if let Some(pcm) = selector.and_then(|q| q.trim().strip_prefix("alsa-pcm:")) {
-        return Ok(AudioTarget::AlsaPipeWire { pcm_name: pcm.to_owned() });
+        return Ok(AudioTarget::AlsaDirect { pcm_name: pcm.to_owned() });
     }
     #[cfg(all(test, not(target_os = "linux")))]
     if selector.and_then(|q| q.trim().strip_prefix("alsa-pcm:")).is_some() {
@@ -232,7 +233,7 @@ fn resolve_audio_target(
             match crate::pipewire::resolve_pipewire_selector(q, &pw_nodes, is_input) {
                 crate::pipewire::PipeWireMatch::Node(node) => {
                     let pcm_name = crate::pipewire::format_alsa_pipewire_pcm(&node.node_name)?;
-                    return Ok(AudioTarget::AlsaPipeWire { pcm_name });
+                    return Ok(AudioTarget::AlsaDirect { pcm_name });
                 }
                 crate::pipewire::PipeWireMatch::ExplicitNotFound(msg)
                 | crate::pipewire::PipeWireMatch::Ambiguous(msg) => {
@@ -240,6 +241,15 @@ fn resolve_audio_target(
                 }
                 crate::pipewire::PipeWireMatch::NotPipeWire => {}
             }
+        }
+        // `cpal 0.16` enumerates ALSA cards by long name and opens `plughw:<card>` (device 0),
+        // dropping ALSA hint PCM names (`hw:CODEC,0`, `plughw:CARD=CODEC,DEV=0, ALSA`,
+        // `plughw:Loopback,1,0`, `dsnoop:`, `dmix:`, `sysdefault:`). Open explicit ALSA PCM
+        // selectors directly via `alsa::PCM` so saved configs, headless `modemd.env` files, and
+        // multi-device cards such as `snd-aloop` device 1 keep working seamlessly.
+        if let Some(res) = crate::pipewire::parse_explicit_alsa_pcm(q) {
+            let pcm_name = res?;
+            return Ok(AudioTarget::AlsaDirect { pcm_name });
         }
     }
     resolve_device(host, selector, is_input).map(AudioTarget::Cpal)
@@ -406,39 +416,45 @@ fn pick_best_from_ranges(
     chosen.map(|(cfg, fmt, _)| (cfg, fmt))
 }
 
-/// Probe whether `device` supports usable audio I/O in the requested direction and return its
-/// nominal sample rate. Falls back to `supported_{input,output}_configs()` when
-/// `default_{input,output}_config()` reports an unsupported hardware format (e.g. 24-bit
-/// USB interfaces on macOS CoreAudio, where `cpal` returns `StreamTypeNotSupported` from
-/// `default_config` even though `supported_configs` exposes `F32`), without doubling failed
-/// `snd_pcm_open` probes on Linux ALSA or retrying unavailable/disconnected devices.
+/// Probe whether `device` supports usable audio I/O in the requested direction and return the
+/// sample rate that [`pick_stream_config`] will open.
+///
+/// Queries `supported_{input,output}_configs()` first via `pick_best_from_ranges`, so the listed
+/// sample rate agrees with the opened rate (e.g. 48 kHz on ALSA instead of ALSA's 44.1 kHz
+/// `default_config` preference) and 24-bit macOS CoreAudio interfaces resolve on the first call.
+/// On Linux ALSA, any error or empty usable set returns `None` immediately so error paths never
+/// trigger a second ALSA probe. On non-Linux hosts, falls back to `default_{input,output}_config`
+/// only when `supported_*_configs()` returned `Ok` with no usable range.
 fn probe_device_direction_sr(device: &Device, is_input: bool) -> Option<u32> {
-    let default_res = if is_input {
-        device.default_input_config()
+    let supported_res = if is_input {
+        device.supported_input_configs().map(pick_best_from_ranges)
     } else {
-        device.default_output_config()
+        device.supported_output_configs().map(pick_best_from_ranges)
     };
-    match default_res {
-        Ok(cfg) if is_usable_sample_format(cfg.sample_format()) => {
-            return Some(cfg.sample_rate().0);
+    match supported_res {
+        Ok(Some((cfg, _))) => Some(cfg.sample_rate.0),
+        Err(_) => None,
+        Ok(None) => {
+            #[cfg(target_os = "linux")]
+            {
+                None
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let default_res = if is_input {
+                    device.default_input_config()
+                } else {
+                    device.default_output_config()
+                };
+                match default_res {
+                    Ok(cfg) if is_usable_sample_format(cfg.sample_format()) => {
+                        Some(cfg.sample_rate().0)
+                    }
+                    _ => None,
+                }
+            }
         }
-        Err(cpal::DefaultStreamConfigError::DeviceNotAvailable) => {
-            return None;
-        }
-        #[cfg(not(target_os = "macos"))]
-        Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported) => {
-            return None;
-        }
-        #[cfg(target_os = "macos")]
-        Err(cpal::DefaultStreamConfigError::StreamTypeNotSupported) => {}
-        Ok(_) | Err(cpal::DefaultStreamConfigError::BackendSpecific { .. }) => {}
     }
-    let supported = if is_input {
-        device.supported_input_configs().ok().and_then(pick_best_from_ranges)
-    } else {
-        device.supported_output_configs().ok().and_then(pick_best_from_ranges)
-    };
-    supported.map(|(cfg, _)| cfg.sample_rate.0)
 }
 
 /// Select the best supported stream config: prefer 48 kHz, mono (or lowest channel count), F32.
@@ -1478,19 +1494,30 @@ fn open_alsa_pcm(
     use alsa::pcm::{Access, Format, HwParams};
     use alsa::ValueOr;
 
-    let pcm = alsa::PCM::new(pcm_name, dir, false)
-        .map_err(|e| AudioError::Stream(format!("ALSA open {pcm_name}: {e}")))?;
+    let pcm = alsa::PCM::new(pcm_name, dir, false).map_err(|e| {
+        if matches!(e.errno(), libc::ENOENT | libc::ENODEV) {
+            AudioError::DeviceNotFound(format!("ALSA PCM '{pcm_name}': {e}"))
+        } else {
+            AudioError::Stream(format!("ALSA open {pcm_name}: {e}"))
+        }
+    })?;
     let hwp = HwParams::any(&pcm).map_err(|e| AudioError::Config(e.to_string()))?;
     hwp.set_access(Access::RWInterleaved)
         .map_err(|e| AudioError::Config(e.to_string()))?;
-    let is_f32 = if hwp.set_format(Format::float()).is_ok() {
+    // Use non-mutating `test_format` / `test_channels` before `set_*` so raw `hw:` devices that
+    // only support S16_LE or stereo never get left with an empty `HwParams` mask on fallback.
+    let is_f32 = if hwp.test_format(Format::float()).is_ok() {
+        hwp.set_format(Format::float())
+            .map_err(|e| AudioError::Config(e.to_string()))?;
         true
     } else {
         hwp.set_format(Format::s16())
             .map_err(|e| AudioError::Config(e.to_string()))?;
         false
     };
-    let channels = if hwp.set_channels(1).is_ok() {
+    let channels = if hwp.test_channels(1).is_ok() {
+        hwp.set_channels(1)
+            .map_err(|e| AudioError::Config(e.to_string()))?;
         1usize
     } else {
         hwp.set_channels_near(1)
@@ -1869,7 +1896,7 @@ fn run_alsa_playback_thread(
     while !closed.load(Ordering::Relaxed) {
         // Reopen immediately if a TX playback timeout flagged `stream_error` externally.
         if tx_out.stream_error.load(Ordering::SeqCst) {
-            eprintln!("[ohf-tx] ALSA PipeWire output stream flagged for recovery; reopening...");
+            eprintln!("[ohf-tx] ALSA output stream ({pcm_name}) flagged for recovery; reopening...");
             thread::sleep(Duration::from_millis(250));
             if closed.load(Ordering::Relaxed) {
                 break;
@@ -1935,7 +1962,7 @@ fn run_alsa_playback_thread(
 
         if need_reopen && !closed.load(Ordering::Relaxed) {
             tx_out.stream_error.store(true, Ordering::SeqCst);
-            eprintln!("[ohf-tx] ALSA PipeWire output stream lost; attempting reopen...");
+            eprintln!("[ohf-tx] ALSA output stream ({pcm_name}) lost; attempting reopen...");
             thread::sleep(Duration::from_millis(250));
             if let Ok((new_pcm, new_meta)) = open_alsa_pcm(&pcm_name, alsa::Direction::Playback) {
                 tx_out.out_sr.store(new_meta.rate, Ordering::Relaxed);
@@ -2321,7 +2348,7 @@ impl SoundcardRigBackend {
                         drop(stream_opt);
                     }
                     #[cfg(target_os = "linux")]
-                    AudioTarget::AlsaPipeWire { pcm_name } => {
+                    AudioTarget::AlsaDirect { pcm_name } => {
                         run_alsa_capture_thread(
                             pcm_name,
                             closed_in,
@@ -2395,7 +2422,7 @@ impl SoundcardRigBackend {
                     drop(stream_opt);
                 }
                 #[cfg(target_os = "linux")]
-                AudioTarget::AlsaPipeWire { pcm_name } => {
+                AudioTarget::AlsaDirect { pcm_name } => {
                     run_alsa_playback_thread(pcm_name, closed_out, tx_out_thread, out_init_tx);
                 }
             })
@@ -4638,5 +4665,51 @@ mod tests {
             dup_out.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
             vec!["10", "11"]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_audio_target_routes_explicit_alsa_pcms_and_fails_closed_on_missing_card() {
+        let host = cpal::default_host();
+        for (sel, expected_pcm) in [
+            ("plughw:Loopback,1,0", "plughw:Loopback,1,0"),
+            ("hw:CODEC,0", "hw:CODEC,0"),
+            ("plughw:CARD=CODEC,DEV=0, ALSA", "plughw:CARD=CODEC,DEV=0"),
+            ("dsnoop:CARD=CODEC,DEV=0", "dsnoop:CARD=CODEC,DEV=0"),
+            ("sysdefault, ALSA", "sysdefault"),
+        ] {
+            for is_input in [true, false] {
+                match resolve_audio_target(&host, Some(sel), is_input) {
+                    Ok(AudioTarget::AlsaDirect { pcm_name }) => {
+                        assert_eq!(pcm_name, expected_pcm, "selector {sel:?}");
+                    }
+                    Ok(AudioTarget::Cpal(_)) => {
+                        panic!("selector {sel:?} should route to AlsaDirect, not Cpal")
+                    }
+                    Err(e) => panic!("selector {sel:?} failed unexpectedly: {e}"),
+                }
+            }
+        }
+
+        // Malformed explicit ALSA prefix fails closed at resolution time.
+        assert!(matches!(
+            resolve_audio_target(&host, Some("hw:"), true),
+            Err(AudioError::DeviceNotFound(_))
+        ));
+        assert!(matches!(
+            resolve_audio_target(&host, Some("hw:CODEC\0,0"), false),
+            Err(AudioError::Config(_))
+        ));
+
+        // Nonexistent explicit ALSA card fails closed at `open_alsa_pcm` with DeviceNotFound.
+        for missing in ["hw:NO_SUCH_OHF_CARD_999,0", "plughw:NO_SUCH_OHF_CARD_999,1,0"] {
+            let err = open_alsa_pcm(missing, alsa::Direction::Capture)
+                .err()
+                .expect("missing ALSA card must fail to open");
+            assert!(
+                matches!(err, AudioError::DeviceNotFound(_)),
+                "expected DeviceNotFound for {missing:?}, got {err:?}"
+            );
+        }
     }
 }

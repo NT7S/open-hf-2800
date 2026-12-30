@@ -73,7 +73,7 @@ ohf-modemd --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt 
 ```
 
 **Running `ohf-modemd` as a `systemd` service (Debian/Ubuntu, Raspberry Pi, Arch/Omarchy):** the `.deb` and Arch packages install `/usr/lib/systemd/system/ohf-modemd.service`, configured via `/etc/open-hf-2800/modemd.env`. The service is not enabled on install, and refuses to start (exit status 2) until you set `CALLSIGN`. Because it runs as its own system user outside your desktop login, it opens ALSA directly and **cannot use a desktop PipeWire or PulseAudio session**:
-- Pick a hardware device for `AUDIO_IN` / `AUDIO_OUT` (run `ohf-modemd --list-audio` and choose an `hw:` / `plughw:` entry for your USB codec), not `default` or `pipewire`.
+- Pick a hardware ALSA device for `AUDIO_IN` / `AUDIO_OUT` (run `ohf-modemd --list-audio` and choose the hardware card entry for your USB codec, e.g. `USB Audio CODEC, ALSA`, or pass an explicit ALSA PCM such as `hw:CODEC,0` / `plughw:Loopback,1,0`), not `default` or `pipewire`.
 - On a machine that also runs a desktop, ensure the desktop audio server isn't already holding that card open (or use a headless OS such as Raspberry Pi OS Lite).
 - Enable and watch logs: `sudo systemctl enable --now ohf-modemd && journalctl -u ohf-modemd -f`.
 
