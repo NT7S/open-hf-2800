@@ -421,7 +421,7 @@ fn transmit_claimed_ack(
         Ok(t) => t,
         Err(e) => {
             svc.record_error(format!("ACK gateway encode failed: {e}"));
-            return ("failed", Some(e), false);
+            return ("skipped", Some(e), false);
         }
     };
 
