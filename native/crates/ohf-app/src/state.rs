@@ -2404,7 +2404,7 @@ impl AppState {
                 if is_qso_stream && !src.trim().is_empty() {
                     let my_call = self.config.callsign.trim().to_ascii_uppercase();
                     let not_self = my_call.is_empty()
-                        || !crate::pota_qso::same_base_callsign(&src, &my_call);
+                        || !crate::pota_qso::same_station_callsign(&src, &my_call);
                     let cur_rf_hz = eff_rf_hz.or_else(|| {
                         crate::adif::effective_rf_freq_hz(
                             self.link_status.as_ref().and_then(|s| s.dial_freq_hz),
@@ -2454,7 +2454,7 @@ impl AppState {
                         // Hunter Turn-2 completion (or Activator receiving TU/TUNEXT tail-end):
                         let tunext_thanks_us = !qso_tu_call.is_empty()
                             && !my_call.is_empty()
-                            && crate::pota_qso::same_base_callsign(&qso_tu_call, &my_call);
+                            && crate::pota_qso::same_station_callsign(&qso_tu_call, &my_call);
                         if addressed_to_us || tunext_thanks_us {
                             let already_logged_today = crate::pota_qso::is_dupe_qso(
                                 &self.qso_log,
@@ -4738,6 +4738,11 @@ impl AppController {
 
     pub fn clear_pota_pileup(&self) {
         self.state.lock().unwrap().pota_qso.pileup.clear();
+        (self.wake_ui)();
+    }
+
+    pub fn clear_active_fast_qso(&self) {
+        self.state.lock().unwrap().pota_qso.active = None;
         (self.wake_ui)();
     }
 

@@ -31,7 +31,7 @@ use num_complex::Complex64;
 use rustfft::FftPlanner;
 use thiserror::Error;
 
-use crate::blanker::{apply_qrn_blanker, complex_excess_kurtosis, BlankerConfig, BlankerMode};
+use crate::blanker::{complex_excess_kurtosis, robust_rms_estimate};
 use crate::framing::{crc24q, pack_maidenhead_grid, unpack_maidenhead_grid};
 
 /// Complex baseband sample rate for OHFD processing (`48_000 / 60 = 800 Hz`).
@@ -2214,34 +2214,96 @@ fn excise_persistent_cw_tones(bb: &[Complex64], planner: &mut FftPlanner<f64>) -
     work
 }
 
+/// Local-window kurtosis-gated QRN impulse blanker for `800 Hz` OHFD complex baseband buffers.
+///
+/// A long (`130 s`) continuous RX ring buffer containing a strong `27.5 s` `OHFD30` (or partially
+/// overlapping `OHFD60`) burst has global excess kurtosis `~1/0.21 - 2 = +2.7 >= 2.0`, so running
+/// a global kurtosis blanker against the 79%-quiet global median blanks ~97% of valid strong
+/// `OHFD30` signals! Evaluating kurtosis and robust RMS inside local `2.0 s` (`1600`-sample)
+/// blocks and capping blanked runs to `<= 300 ms` (`240` samples, with a boundary continuity guard
+/// against sustained turn-on/turn-off edges) preserves 100% of strong `OHFD30`/`OHFD60`/`OHFD120`
+/// frames in arbitrary-length ring buffers while still zero-blanking real impulsive QRN crashes.
+fn blank_ohfd_qrn_local(
+    bb: &[Complex64],
+    threshold_sigma: f64,
+    kurtosis_gate: f64,
+) -> Vec<Complex64> {
+    const LOCAL_WIN_SAMPLES: usize = 1_600; // 2.0 s @ 800 Hz baseband
+    const MAX_SPIKE_RUN_SAMPLES: usize = 240; // 300 ms @ 800 Hz baseband
+
+    let n = bb.len();
+    let mut out = bb.to_vec();
+    if n == 0 {
+        return out;
+    }
+
+    let mut flagged = vec![false; n];
+    let mut block_thresh = vec![f64::INFINITY; n.div_ceil(LOCAL_WIN_SAMPLES)];
+
+    for (blk_idx, chunk) in bb.chunks(LOCAL_WIN_SAMPLES).enumerate() {
+        let base = blk_idx * LOCAL_WIN_SAMPLES;
+        let mut any_non_finite = false;
+        for (i, v) in chunk.iter().enumerate() {
+            if !v.re.is_finite() || !v.im.is_finite() {
+                out[base + i] = Complex64::new(0.0, 0.0);
+                any_non_finite = true;
+            }
+        }
+        if !any_non_finite && complex_excess_kurtosis(chunk) < kurtosis_gate {
+            continue;
+        }
+        let rms = robust_rms_estimate(chunk);
+        let thresh = threshold_sigma * rms;
+        block_thresh[blk_idx] = thresh;
+        for (i, v) in chunk.iter().enumerate() {
+            let mag = v.norm();
+            if mag.is_finite() && mag > thresh {
+                flagged[base + i] = true;
+            }
+        }
+    }
+
+    let mut i = 0usize;
+    while i < n {
+        if !flagged[i] {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < n && flagged[i] {
+            i += 1;
+        }
+        let end = i;
+        let run_len = end - start;
+        if run_len > MAX_SPIKE_RUN_SAMPLES {
+            continue;
+        }
+        // If this run terminated only because it hit a 2.0 s block boundary where a sustained
+        // strong OHFD frame continues at high amplitude in the adjacent block, leave it intact.
+        let thresh_start = block_thresh[start / LOCAL_WIN_SAMPLES];
+        let thresh_end = block_thresh[(end - 1) / LOCAL_WIN_SAMPLES];
+        let continues_left = start > 0
+            && start.is_multiple_of(LOCAL_WIN_SAMPLES)
+            && bb[start - 1].norm() > thresh_start;
+        let continues_right =
+            end < n && end.is_multiple_of(LOCAL_WIN_SAMPLES) && bb[end].norm() > thresh_end;
+        if continues_left || continues_right {
+            continue;
+        }
+        for v in &mut out[start..end] {
+            *v = Complex64::new(0.0, 0.0);
+        }
+    }
+    out
+}
+
 /// Apply combined QRM/QRN conditioning: pre-blank extreme lightning impulses (so they don't bias
-/// CW fitting), excise persistent CW birdies in time domain, then apply kurtosis-gated zero-blanking.
+/// CW fitting), excise persistent CW birdies in time domain, then apply local kurtosis-gated
+/// impulse blanking.
 fn preprocess_ohfd_baseband(bb: &[Complex64], planner: &mut FftPlanner<f64>) -> Vec<Complex64> {
-    let pre_cfg = BlankerConfig {
-        enabled: true,
-        mode: BlankerMode::ZeroBlank,
-        threshold_sigma: 3.5,
-        adaptive_kurtosis: true,
-        kurtosis_gate: 2.0,
-        llr_clip: 20.0,
-    };
-    let work = if complex_excess_kurtosis(bb) >= 2.0 {
-        apply_qrn_blanker(bb, &pre_cfg).0
-    } else {
-        bb.to_vec()
-    };
-
+    let work = blank_ohfd_qrn_local(bb, 3.5, 2.0);
     let work = excise_persistent_cw_tones(&work, planner);
-
-    let post_cfg = BlankerConfig {
-        enabled: true,
-        mode: BlankerMode::ZeroBlank,
-        threshold_sigma: 3.2,
-        adaptive_kurtosis: true,
-        kurtosis_gate: 2.5,
-        llr_clip: 20.0,
-    };
-    apply_qrn_blanker(&work, &post_cfg).0
+    blank_ohfd_qrn_local(&work, 3.2, 2.5)
 }
 
 /// Robust noise variance estimator for complex circular Gaussian off-tone powers (`median / ln 2`),
@@ -4517,5 +4579,88 @@ mod tests {
         // Low 4 bits of byte 14 are check_in_status.
         valid_raw[14] = (valid_raw[14] & 0xF0) | 9;
         assert!(unpack_ohfd_frame(&valid_raw).is_err());
+    }
+
+    #[test]
+    fn strong_ohfd30_ohfd60_ohfd120_in_full_130s_ring_decode_without_qrn_self_blanking() {
+        // Real-bench regression (v0.7.1-beta.1): in a full 130 s (104,000-sample) OhfdService ring
+        // buffer, a strong 27.5 s OHFD30 burst occupies ~21% of the buffer (global kurtosis ~+2.5),
+        // which caused the old global QRN blanker to zero-blank ~97% of the signal.
+        // Verify all three tiers (OHFD30, OHFD60, OHFD120) decode cleanly at +15 dB and +25 dB
+        // inside a full 130 s noise ring buffer with `enable_qrm_mitigation: true`.
+        let ring_samples = 130 * (OHFD_BASEBAND_FS_HZ as usize);
+        let spot_frame = OhfdFrame {
+            callsign: "NT7S".to_owned(),
+            ssid: 1,
+            grid: Some("CN85kc".to_owned()),
+            power_dbm: Some(30),
+            seq: 2,
+            payload: OhfdPayload::SelfSpot {
+                freq_idx: ohfd_freq_hz_to_idx(7_044_600),
+                mode: OhfdSpotMode::Ohf500,
+                activity: OhfdActivityRef::parse_str("US-1234").unwrap(),
+            },
+        };
+
+        // Deterministic Box-Muller AWGN generator (noise floor sigma = 0.005 in 800 Hz baseband).
+        let make_noise = |seed: u64| -> Vec<Complex64> {
+            let mut s = seed;
+            let mut next_u = || -> f64 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (((s >> 11) as f64) + 0.5) / ((1u64 << 53) as f64)
+            };
+            let sigma_comp = 0.005 / 2.0_f64.sqrt();
+            (0..ring_samples)
+                .map(|_| {
+                    let u1 = next_u().max(1e-12);
+                    let u2 = next_u();
+                    let r = (-2.0 * u1.ln()).sqrt() * sigma_comp;
+                    let th = TAU * u2;
+                    Complex64::new(r * th.cos(), r * th.sin())
+                })
+                .collect()
+        };
+
+        for (tier, start_sec, snr_2500_db, seed) in [
+            (OhfdTier::Ohfd30, 58.0_f64, 15.0_f64, 0x1301u64),
+            (OhfdTier::Ohfd30, 12.1_f64, 25.0_f64, 0x1302u64),
+            (OhfdTier::Ohfd60, 35.0_f64, 20.0_f64, 0x1303u64),
+            (OhfdTier::Ohfd120, 8.0_f64, 20.0_f64, 0x1304u64),
+        ] {
+            let mut bb = make_noise(seed);
+            let syms = encode_ohfd_symbols(&spot_frame, tier).unwrap();
+            let sig = modulate_ohfd_complex(
+                &syms,
+                tier,
+                &OhfdModConfig {
+                    fs_hz: OHFD_BASEBAND_FS_HZ,
+                    carrier_hz: -18.5,
+                    gfsk_bt: Some(1.0),
+                    ..OhfdModConfig::default()
+                },
+            );
+            // Scale signal amplitude relative to 0.005 RMS noise in 800 Hz BW:
+            // SNR_800 = SNR_2500 + 10*log10(2500/800)
+            let snr_800_db = snr_2500_db + 10.0 * (2500.0_f64 / 800.0).log10();
+            let amp = 0.005 * 10.0_f64.powf(snr_800_db / 20.0);
+            let s0 = (start_sec * OHFD_BASEBAND_FS_HZ).round() as usize;
+            for (i, &c) in sig.iter().enumerate() {
+                bb[s0 + i] += c * amp;
+            }
+            let cfg = OhfdRxConfig {
+                tiers: vec![tier],
+                search_bw_hz: 200.0,
+                enable_qrm_mitigation: true,
+                ..OhfdRxConfig::default()
+            };
+            let hits = decode_ohfd_baseband(&bb, &cfg);
+            assert_eq!(
+                hits.len(),
+                1,
+                "{tier:?} @ {snr_2500_db:+.0} dB in 130 s ring must decode (got {} hits)",
+                hits.len()
+            );
+            assert_eq!(hits[0].frame, spot_frame);
+        }
     }
 }

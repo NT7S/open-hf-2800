@@ -38,7 +38,8 @@ pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeatu
 pub use pota_qso::{
     base_callsign, build_pota_ohfd_self_spot_payload, compute_activation_stats, decode_qso_payload,
     extract_activity_ref, format_field_cq_text, infer_sig_from_ref, is_dupe_qso,
-    narrow_slot_index, recommended_retry_timeout_sec, same_base_callsign, select_narrow_qso_gear,
+    narrow_slot_index, recommended_retry_timeout_sec, same_base_callsign, same_station_callsign,
+    select_narrow_qso_gear,
     ActivationStats, ActiveFastQso, DecodedQsoPayload, FastQsoAckPhase, FieldQsoMode, FieldQsoRole,
     NarrowQsoGear, PileupEntry, PotaQsoConfig, PotaQsoState, QsoMessage, DEFAULT_FAST_QSO_RETRIES,
     MAX_FAST_QSO_RETRIES, MAX_PILEUP_QUEUE,
@@ -4420,6 +4421,67 @@ winlink_enabled = true
                 ack_chat.contains("K7CNCL") && !ack_chat.contains("Chase RV3"),
                 "ok:false chat line should not blame Chase RV3 for aborts/cancels: {ack_chat}"
             );
+        }
+
+        // (e) Real-bench regression (v0.7.1-beta.1): Dual-rig same-base-callsign with different
+        //     SSIDs (`NT7S` Hunter hearing `NT7S-1` Activator CQ) MUST enter Heard Activators,
+        //     while `NT7S-0` self-echo is still ignored!
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.callsign = "NT7S".into();
+            st.config.pota_qso.mode = FieldQsoMode::Pota;
+            st.config.pota_qso.role = FieldQsoRole::Hunter;
+            st.pota_qso.pileup.clear();
+            let cq_bytes = QsoMessage {
+                stage: "CQ".into(),
+                exchange: "CN85".into(),
+                reference: "US-1234".into(),
+                ..Default::default()
+            }
+            .pack_cbor();
+            use base64::Engine as _;
+            let cq_b64 = base64::engine::general_purpose::STANDARD.encode(&cq_bytes);
+            // Self-echo NT7S-0 -> ignored
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "NT7S-0".into(),
+                dst: "CQ".into(),
+                addressed_to_us: false,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 900,
+                gear: "N1".into(),
+                snr_db: Some(20.0),
+                evm_db: Some(-15.0),
+                cfo_hz: None,
+                carrier_hz: Some(600.0),
+                rf_freq_hz: Some(7_044_600.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: cq_b64.clone(),
+            });
+            assert!(
+                st.pota_qso.pileup.is_empty(),
+                "NT7S-0 self-echo must NOT enter Heard Activators"
+            );
+            // Second rig NT7S-1 -> MUST enter Heard Activators!
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "NT7S-1".into(),
+                dst: "CQ".into(),
+                addressed_to_us: false,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 901,
+                gear: "N1".into(),
+                snr_db: Some(22.0),
+                evm_db: Some(-16.0),
+                cfo_hz: None,
+                carrier_hz: Some(600.0),
+                rf_freq_hz: Some(7_044_600.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: cq_b64,
+            });
+            assert_eq!(st.pota_qso.pileup.len(), 1);
+            assert_eq!(st.pota_qso.pileup[0].call, "NT7S-1");
+            assert_eq!(st.pota_qso.pileup[0].sig_info, "US-1234");
         }
 
         let _ = std::fs::remove_file(&adif_path);

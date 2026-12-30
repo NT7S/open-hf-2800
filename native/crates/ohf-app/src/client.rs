@@ -99,7 +99,10 @@ impl OhfConnection {
                                     continue;
                                 }
                                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                                    if val.get("ok").is_some() {
+                                    // `ServerEvent` frames always carry `"event"` (e.g. `DGRAM_ACK`
+                                    // carries BOTH `"event": "DGRAM_ACK"` and `"ok": true|false`).
+                                    // Only route to `ControlResp` when `"event"` is absent.
+                                    if val.get("event").is_none() && val.get("ok").is_some() {
                                         match serde_json::from_value::<ControlResp>(val) {
                                             Ok(resp) => {
                                                 let _ = resp_tx.send(resp);
@@ -328,5 +331,86 @@ mod tests {
         assert!(response_matches(Some("DGRAM_TX"), &mk(Some("DGRAM_TX"))));
         assert!(response_matches(Some("DGRAM_TX"), &mk(None)));
         assert!(response_matches(None, &mk(Some("X"))));
+    }
+
+    #[test]
+    fn dgram_ack_events_with_ok_field_route_to_on_event_not_control_resp() {
+        // Real-bench regression (v0.7.1-beta.1): `DGRAM_ACK` carries both `"event":"DGRAM_ACK"`
+        // and `"ok": true|false`. The TCP reader MUST dispatch it to `on_event`, never `resp_tx`.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = BufWriter::new(stream);
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) > 0 {
+                // Push BOTH ok:true and ok:false DGRAM_ACK events right before the DGRAM_TX reply!
+                writeln!(
+                    writer,
+                    r#"{{"event":"DGRAM_ACK","src":"W1AW","ack_seq":42,"ok":true,"snr_db":14.5,"evm_db":-12.0,"rec_gear":"N2"}}"#
+                )
+                .unwrap();
+                writeln!(
+                    writer,
+                    r#"{{"event":"DGRAM_ACK","src":"W1AW","ack_seq":43,"ok":false,"snr_db":null,"evm_db":null,"rec_gear":null}}"#
+                )
+                .unwrap();
+                writeln!(writer, r#"{{"ok":true,"cmd":"DGRAM_TX","seq":42}}"#).unwrap();
+                writer.flush().unwrap();
+            }
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        let got_events = Arc::new(Mutex::new(Vec::<ServerEvent>::new()));
+        let ev_c = Arc::clone(&got_events);
+        let conn = OhfConnection::connect(
+            "127.0.0.1",
+            port,
+            0,
+            30,
+            Arc::new(move |ev| {
+                ev_c.lock().unwrap().push(ev);
+            }),
+            Arc::new(|_| {}),
+            Arc::new(|_| {}),
+        )
+        .unwrap();
+
+        let resp = conn
+            .send_cmd(&ControlCmd::DgramTx {
+                dst: "W1AW".into(),
+                data_b64: "QQ==".into(),
+                gear: Some("N2".into()),
+                stream_id: 10,
+                seq: None,
+                rv: 0,
+                ack_req: true,
+                carrier_hz: Some(1150.0),
+                backoff_ms: 0.0,
+                max_retries: Some(2),
+                retry_timeout_sec: Some(9.5),
+            })
+            .unwrap();
+        assert!(resp.ok);
+        assert_eq!(resp.cmd.as_deref(), Some("DGRAM_TX"));
+        assert_eq!(resp.extra.get("seq").and_then(|v| v.as_u64()), Some(42));
+
+        let evs = got_events.lock().unwrap();
+        assert_eq!(evs.len(), 2, "both ok:true and ok:false DGRAM_ACK must reach on_event: {evs:?}");
+        assert!(matches!(
+            &evs[0],
+            ServerEvent::DgramAck { src, seq: 42, ok: true, rec_gear: Some(g), .. }
+            if src == "W1AW" && g == "N2"
+        ));
+        assert!(matches!(
+            &evs[1],
+            ServerEvent::DgramAck { src, seq: 43, ok: false, .. }
+            if src == "W1AW"
+        ));
+
+        conn.close();
+        srv.join().unwrap();
     }
 }

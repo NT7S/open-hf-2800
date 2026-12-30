@@ -2412,7 +2412,7 @@ impl OhfGuiApp {
             );
             if ui
                 .button("Clear")
-                .on_hover_text("Clear Work, Grid, Ref, S, and R fields")
+                .on_hover_text("Clear Work, Grid, Ref, S, R fields and dismiss the active Quick-ACK status pill")
                 .clicked()
             {
                 self.qso_call.clear();
@@ -2421,6 +2421,7 @@ impl OhfGuiApp {
                 self.qso_their_sig_info.clear();
                 self.qso_rst_sent.clear();
                 self.qso_rst_rcvd.clear();
+                self.ctrl.clear_active_fast_qso();
             }
 
             let cq_preview = ohf_app::format_field_cq_text(&pota_cfg, &rapid_cq_tmpl, &mycall, &mygrid);

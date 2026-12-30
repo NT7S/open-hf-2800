@@ -34,6 +34,27 @@ pub fn same_base_callsign(a: &str, b: &str) -> bool {
     !ba.is_empty() && ba.eq_ignore_ascii_case(bb)
 }
 
+/// Normalize a station callsign matching `CallsignAddress::format_call()`: uppercase, trimming
+/// whitespace, and stripping ONLY a `-0` SSID (keeping `-1`..`-15` distinct so dual-rig SSIDs
+/// like `NT7S` and `NT7S-1` are recognized as separate stations).
+pub fn normalize_station_callsign(call: &str) -> String {
+    let up = call.trim().to_ascii_uppercase();
+    if let Some((base, ssid)) = up.rsplit_once('-') {
+        if !base.is_empty() && ssid == "0" {
+            return base.to_owned();
+        }
+    }
+    up
+}
+
+/// True when two callsigns refer to the exact same station (case-insensitive, treating `-0` as
+/// bare callsign while keeping distinct non-zero SSIDs like `NT7S` vs `NT7S-1` separate).
+pub fn same_station_callsign(a: &str, b: &str) -> bool {
+    let na = normalize_station_callsign(a);
+    let nb = normalize_station_callsign(b);
+    !na.is_empty() && na == nb
+}
+
 /// Maximum entries retained in the live multi-slot pileup queue.
 pub const MAX_PILEUP_QUEUE: usize = 32;
 
