@@ -340,7 +340,7 @@ def send_api_json_cmd(host: str, port: int, payload: dict[str, Any], timeout_sec
                 if not raw_line:
                     continue
                 obj = json.loads(raw_line)
-                if "ok" in obj:
+                if "ok" in obj and ("event" not in obj or obj.get("event") == "LINK_STATUS"):
                     return obj
     raise RuntimeError(f"No command reply from API {host}:{port}")
 

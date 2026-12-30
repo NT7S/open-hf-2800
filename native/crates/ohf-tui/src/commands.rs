@@ -3069,10 +3069,38 @@ mod tests {
             execute_input_line("/qack on 9", &ctrl, 1150.0),
             CommandOutcome::Error(_)
         ));
+        ctrl.state.lock().unwrap().pota_qso.active = Some(ohf_app::ActiveFastQso {
+            submit_id: 1,
+            peer_call: "W1AW".into(),
+            carrier_hz: 1150.0,
+            gear: "N1".into(),
+            stage: "EXCH".into(),
+            tx_seq: Some(42),
+            submit_epoch: 1,
+            ack_requested: true,
+            max_retries: 2,
+            phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                seq: 42,
+                attempt: 1,
+                max_attempts: 3,
+            },
+            rst_sent: "+10".into(),
+            rst_rcvd: String::new(),
+            their_grid: "FN31".into(),
+            their_sig: String::new(),
+            their_sig_info: String::new(),
+            tu_prev_call: None,
+            auto_logged: false,
+            started_utc: chrono::Utc::now(),
+        });
         assert!(matches!(
             execute_input_line("/qack clear", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("Cleared")
         ));
+        assert!(
+            ctrl.state.lock().unwrap().pota_qso.active.is_none(),
+            "/qack clear must clear pota_qso.active"
+        );
         assert!(matches!(
             execute_input_line("/autolog off", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("disabled")

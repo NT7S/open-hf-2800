@@ -244,7 +244,7 @@ Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-b
 - **QSO Macro & Logging Bar:**
   - Fields: **`Work:`** (target callsign), **`Grid:`**, **`S:`** (sent SNR report), **`R:`** (received SNR report), **`Note:`** (e.g., `POTA US-1234`).
   - **Editable CQ Message (`CQ Msg:`):** Defaults to **`CQ DE {CALL} {GRID}`** (`{CALL}` and `{GRID}` expand automatically from Setup, or type any literal CQ text such as `CQ POTA US-1234 DE {CALL} {GRID}`). Saved automatically in your config.
-  - One-click macros: **`CQ`** (transmits your configured CQ message), **`Reply`** (`<THEM> DE <YOU> <S> <GRID>`), **`RRR 73`**, plus a free-text **`Send QSO Burst`** box.
+  - One-click macros: **`CQ`** (transmits your configured CQ message), **`Reply`** / **`EXCH (ACK)`**, **`RRR 73`** / **`RR73`**, **`TU + Next`**, **`Clear`** (clears the Work/Grid/Ref/S/R inputs and dismisses the active Quick-ACK status pill without canceling an in-flight TX — use **`Abort`** / **`Cancel`** to cancel TX), plus a free-text **`Send QSO Burst`** box.
   - **`Log ADIF`:** Appends a standard **ADIF 3.1.4** record (`MODE=DATA`, `SUBMODE=OHF2800` or `OHF500`, `FREQ`, `BAND`, `RST_SENT/RCVD`, `GRIDSQUARE`, `COMMENT`) to `ohf_qso_log.adi`.
 - **Heard Stations (left table):**
   - Lists every station decoded from CQs, QSOs, micro-beacons, or data frames with Slot, Gear, SNR, Grid, and Age.
@@ -398,7 +398,7 @@ Press **`2`** in `[NORMAL]` mode to switch to **Rapid QSO**, designed for fast o
 1. **Pick a slot & watch activity:** Press **`s`** to cycle your active TX carrier slot (`600` → `1150` → `1700` → `2250` → `1500 Hz`, shown in the panel title `s=Slot(600Hz)`). Overheard CQs, beacons, and exchanges stream into the **4-Slot Rapid QSO Feed** at bottom-left, with calls addressed to your callsign highlighted in bright green, while **Channel Health & Coaching** at bottom-right shows live Doppler, Delay Spread, QRN Blanked %, and ACM status.
 2. **Call CQ or Auto-CQ with one key:** Press **`c`** to transmit a CQ burst on your active slot, **`a`** to toggle Auto-CQ, or `/` → `/beacon` to send a propagation micro-beacon.
 3. **Answer a heard station:** Use **`↑`/`↓`** (or `j`/`k`) to highlight any row in **Heard Stations** (cyan bar), then press **`Enter`** to connect directly on **their exact carrier frequency** (e.g., `K7POTA` on `600 Hz`) — or press `/` → `/cq K7POTA DE NT7S-1 +14 CN85` for a zero-handshake QSO burst.
-4. **Log to ADIF 3.1.4:** Press **`l`** for an instant one-key ADIF entry using the highlighted station's callsign, frequency, `OHF500`/`OHF2800` submode, SNR, and grid — or press `/` → `/log K7POTA +14 +12 CN85 POTA US-3182` to include both RST reports and a park/summit note. Press **`C`** (`Shift+C`) to clear the heard table.
+4. **Log to ADIF 3.1.4:** Press **`l`** for an instant one-key ADIF entry using the highlighted station's callsign, frequency, `OHF500`/`OHF2800` submode, SNR, and grid — or press `/` → `/log K7POTA +14 +12 CN85 POTA US-3182` to include both RST reports and a park/summit note. Press **`C`** (`Shift+C`) to clear the heard table, pileup queue, and active Quick-ACK status pill (or use `/qack clear` to dismiss only the Quick-ACK status pill without canceling an in-flight TX).
 
 ### Roundtable, Bulletins & Coordinated CAT QSY in `ohf-tui` (Tab `3` & Slash Commands)
 

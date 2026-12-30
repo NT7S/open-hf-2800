@@ -4612,8 +4612,9 @@ mod tests {
         // Real-bench regression (v0.7.1-beta.1): in a full 130 s (104,000-sample) OhfdService ring
         // buffer, a strong 27.5 s OHFD30 burst occupies ~21% of the buffer (global kurtosis ~+2.5),
         // which caused the old global QRN blanker to zero-blank ~97% of the signal.
-        // Verify all three tiers (OHFD30, OHFD60, OHFD120) decode cleanly at +15 dB and +25 dB
-        // inside a full 130 s noise ring buffer with `enable_qrm_mitigation: true`.
+        // Verify all three tiers decode cleanly inside a full 130 s noise ring buffer with
+        // `enable_qrm_mitigation: true`: OHFD30 at +15 dB and +25 dB, OHFD60 at +20 dB, and
+        // OHFD120 at +20 dB.
         let ring_samples = 130 * (OHFD_BASEBAND_FS_HZ as usize);
         let spot_frame = OhfdFrame {
             callsign: "NT7S".to_owned(),
@@ -4787,7 +4788,7 @@ mod tests {
     #[test]
     fn weak_ohfd30_decodes_under_heavy_impulsive_qrn_when_mitigation_enabled() {
         // End-to-end proof that `blank_ohfd_qrn_local` actively rescues a weak OHFD30 signal under
-        // heavy `+25 dB` impulsive QRN (including crashes straddling 2.0 s block boundaries) that
+        // heavy `+30 dB` impulsive QRN (including crashes straddling 2.0 s block boundaries) that
         // completely destroys decoding when `enable_qrm_mitigation` is false.
         let ring_samples = 45 * (OHFD_BASEBAND_FS_HZ as usize);
         let frame = OhfdFrame {

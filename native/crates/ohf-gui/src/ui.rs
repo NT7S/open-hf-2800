@@ -2664,7 +2664,10 @@ impl OhfGuiApp {
                                                             .unwrap_or_else(|| format!("{:.0}", pe.carrier_hz));
                                                         ui.horizontal(|ui| {
                                                             let lbl = ui.selectable_label(
-                                                                self.qso_call.eq_ignore_ascii_case(&pe.call),
+                                                                ohf_app::same_station_callsign(
+                                                                    &self.qso_call,
+                                                                    &pe.call,
+                                                                ),
                                                                 &pe.call,
                                                             );
                                                             if lbl.clicked() {
