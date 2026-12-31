@@ -1340,8 +1340,21 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('b') => {
-                self.ctrl.send_beacon_now();
-                self.set_notice("Beacon TX requested.", false);
+                if self.ctrl.send_beacon_now() {
+                    self.set_notice("Beacon TX requested.", false);
+                } else {
+                    let msg = self
+                        .ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_notice
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "Fast-QSO TX is in progress — wait or run /cancel.".into()
+                        });
+                    self.set_notice(msg, true);
+                }
                 true
             }
             KeyCode::Char('f') => {

@@ -353,12 +353,12 @@ pub fn execute_input_line(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(def_to)
                         .clamp(1, 60);
+                    if field_role == ohf_app::FieldQsoRole::Hunter {
+                        return CommandOutcome::Error(
+                            "Switch Role to Activator (/role activator) before starting Auto-CQ.".into(),
+                        );
+                    }
                     if rest.len() <= start_idx + 2 && field_mode != ohf_app::FieldQsoMode::Casual {
-                        if field_role == ohf_app::FieldQsoRole::Hunter {
-                            return CommandOutcome::Error(
-                                "Switch Role to Activator (/role activator) before starting Field Auto-CQ.".into(),
-                            );
-                        }
                         ctrl.start_fast_qso_auto_cq(
                             active_slot_hz,
                             interval,
@@ -1670,8 +1670,20 @@ pub fn execute_input_line(
         }
 
         "/beacon" => {
-            ctrl.send_beacon_now();
-            CommandOutcome::Notice("Beacon TX requested.".into())
+            if ctrl.send_beacon_now() {
+                CommandOutcome::Notice("Beacon TX requested.".into())
+            } else {
+                let msg = ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .last_notice
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Fast-QSO TX is in progress — wait for ACK/timeout or run /cancel.".into()
+                    });
+                CommandOutcome::Error(msg)
+            }
         }
 
         "/join" => {
@@ -2384,6 +2396,18 @@ pub fn execute_input_line(
         "/spot" => {
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
+            }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel before self-spotting."
+                ));
             }
             if !rest
                 .first()
@@ -3345,6 +3369,10 @@ mod tests {
             CommandOutcome::Error(s) if s.contains("Activator")
         ));
         assert!(matches!(
+            execute_input_line("/autocq start 30 10 hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("Activator")
+        ));
+        assert!(matches!(
             execute_input_line("/work K7ACT", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("pileup queue")
         ));
@@ -3422,6 +3450,14 @@ mod tests {
         ));
         assert!(matches!(
             execute_input_line("/work K7OTHER", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/spot confirm", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/beacon", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("K7HUNT")
         ));
         assert!(matches!(

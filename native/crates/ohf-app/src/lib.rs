@@ -4821,19 +4821,30 @@ winlink_enabled = true
             });
         }
 
-        // High #1 (round 1 & 2): CQ, Auto-CQ (Field and custom), TU+Next, EXCH, and StreamId::Qso
-        // send_dgram (Send QSO Burst / `/cq hello`) MUST NOT abandon K7WAIT or transmit during
-        // Chase ACK wait; Clear MUST NOT drop the Chase lock without canceling the burst.
+        // High #1 (rounds 1-3) & Medium/Low: CQ, Auto-CQ (Field and custom), TU+Next, EXCH,
+        // StreamId::Qso / RawCq / Chat datagrams, OHFD30 self-spot, and micro-beacon MUST NOT
+        // transmit while K7WAIT is in-flight; Clear MUST be a no-op (preserving both K7WAIT
+        // and any RR73 prompt) until canceled or finished.
+        ctrl.state.lock().unwrap().pota_qso.hunter_awaiting_rr73_for = "K7WAIT".into();
         let chat_before_locks = ctrl.state.lock().unwrap().chat.len();
         ctrl.send_fast_qso_cq(Some(1150.0));
         ctrl.start_fast_qso_auto_cq(1150.0, 30, 10, true);
         ctrl.start_auto_cq("hello".into(), ohf_proto::StreamId::Qso as u8, "N1".into(), 1150.0, 30, 10, true);
         ctrl.send_dgram("CQ", "hello", ohf_proto::StreamId::Qso as u8, Some("N1".into()), Some(1150.0));
+        ctrl.send_dgram("CQ", "cq chat", ohf_proto::StreamId::RawCq as u8, Some("N1".into()), Some(1150.0));
+        ctrl.send_dgram("W1AW", "hi", ohf_proto::StreamId::Chat as u8, Some("N1".into()), Some(1150.0));
+        assert!(ctrl.send_pota_ohfd_self_spot().is_err(), "self-spot must refuse during Chase wait");
+        assert!(!ctrl.send_beacon_now(), "micro-beacon must refuse during Chase wait");
         assert!(ctrl.send_fast_qso_tu_next("K7WAIT").is_none());
         ctrl.send_fast_qso_turn("K7NEXT", "EXCH", "", None, Some(1700.0), "", "", "", "", "");
         assert!(
             !ctrl.clear_active_fast_qso(),
             "Clear must not drop an in-flight Chase lock without canceling the daemon burst"
+        );
+        assert_eq!(
+            ctrl.state.lock().unwrap().pota_qso.hunter_awaiting_rr73_for,
+            "K7WAIT",
+            "refused Clear must not wipe RR73 prompt while in-flight"
         );
         // Subsequent CQ after non-destructive Clear must still be refused!
         ctrl.send_fast_qso_cq(Some(1150.0));
@@ -4843,7 +4854,7 @@ winlink_enabled = true
             assert_eq!(
                 st.chat.len(),
                 chat_before_locks,
-                "no QSO burst or custom CQ may transmit while K7WAIT is in-flight"
+                "no QSO/RawCq/Chat burst may transmit while K7WAIT is in-flight"
             );
             assert_eq!(
                 st.pota_qso.active.as_ref().map(|a| a.peer_call.as_str()),
@@ -4858,6 +4869,14 @@ winlink_enabled = true
             ctrl.clear_active_fast_qso(),
             "Clear succeeds once K7WAIT is no longer in-flight"
         );
+        // Hunter role must refuse custom-message Auto-CQ as well as Field Auto-CQ.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = FieldQsoRole::Hunter;
+        }
+        ctrl.start_auto_cq("hello".into(), ohf_proto::StreamId::Qso as u8, "N1".into(), 1150.0, 30, 10, true);
+        assert!(!ctrl.state.lock().unwrap().auto_cq.active);
+        ctrl.state.lock().unwrap().config.pota_qso.role = FieldQsoRole::Activator;
 
         // High #2: stop-on-reply bumps auto_cq_gen so a racing worker tick cannot transmit
         // or clear a QSO that just started.

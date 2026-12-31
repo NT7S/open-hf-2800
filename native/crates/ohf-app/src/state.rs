@@ -4615,6 +4615,14 @@ impl AppController {
                 (self.wake_ui)();
                 return;
             }
+            if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                st.set_last_notice(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
+                ));
+                drop(st);
+                (self.wake_ui)();
+                return;
+            }
             let mc = st
                 .link_status
                 .as_ref()
@@ -4754,15 +4762,13 @@ impl AppController {
                     return false;
                 }
             }
-            if stream_id == ohf_proto::StreamId::Qso as u8 {
-                if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
-                    st.set_last_notice(format!(
-                        "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
-                    ));
-                    drop(st);
-                    (self.wake_ui)();
-                    return false;
-                }
+            if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                st.set_last_notice(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
+                ));
+                drop(st);
+                (self.wake_ui)();
+                return false;
             }
             let mc = st.config.callsign.clone();
             let epoch = st.conn_epoch;
@@ -4993,12 +4999,10 @@ impl AppController {
 
     /// Clear non-in-flight Fast-QSO state (completed pills, standby cooldowns, and idle/terminal
     /// active status). Never drops an in-flight Chase ACK wait without canceling the daemon burst;
-    /// returns `true` if active state was cleared or `false` if an in-flight TX was preserved.
+    /// when an in-flight TX is active, returns `false` without mutating any Fast-QSO state
+    /// (preserving RR73 prompts and active tracking).
     pub fn clear_active_fast_qso(&self) -> bool {
         let mut st = self.state.lock().unwrap();
-        st.pota_qso.clear_hunter_standby();
-        st.pota_qso.activator_cooldown_until = None;
-        st.pota_qso.clear_completed();
         let in_flight = st
             .pota_qso
             .active
@@ -5016,6 +5020,9 @@ impl AppController {
             false
         } else {
             st.pota_qso.active = None;
+            st.pota_qso.clear_hunter_standby();
+            st.pota_qso.activator_cooldown_until = None;
+            st.pota_qso.clear_completed();
             true
         };
         drop(st);
@@ -5976,8 +5983,9 @@ impl AppController {
     /// integer RF frequency + `OHF500`/`OHF2800` mode + park ref, or Schema 0 beacon fallback).
     /// Returns `Err(reason)` without transmitting when `my_ref` cannot be encoded in Schema 5.
     pub fn send_pota_ohfd_self_spot(&self) -> Result<String, String> {
-        let (dial_hz, slot_hz, is_narrow, cfg, blocked) = {
+        let (dial_hz, slot_hz, is_narrow, cfg, blocked, in_flight_peer) = {
             let st = self.state.lock().unwrap();
+            let in_flight = st.pota_qso.in_flight_peer().map(str::to_owned);
             let call = st.config.callsign.trim().to_ascii_uppercase();
             let blocked = call.is_empty()
                 || call == "N0CALL"
@@ -5997,8 +6005,19 @@ impl AppController {
             let is_narrow = explicit_narrow
                 || st.effective_narrow_only()
                 || (st.active_slot_hz - ohf_proto::USB_CARRIER_HZ).abs() >= 40.0;
-            (dial, st.active_slot_hz, is_narrow, st.config.pota_qso.clone(), blocked)
+            (dial, st.active_slot_hz, is_narrow, st.config.pota_qso.clone(), blocked, in_flight)
         };
+        if let Some(peer) = in_flight_peer {
+            let reason = format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX before self-spotting."
+            );
+            {
+                let mut st = self.state.lock().unwrap();
+                st.set_last_notice(reason.clone());
+            }
+            (self.wake_ui)();
+            return Err(reason);
+        }
         let (schema, payload, summary) = match crate::pota_qso::build_pota_ohfd_self_spot_payload(
             dial_hz, slot_hz, is_narrow, &cfg,
         ) {
@@ -6396,10 +6415,11 @@ impl AppController {
         });
     }
 
-    pub fn send_beacon_now(&self) {
-        let (grid, pwr, caps, narrow, slot) = {
+    pub fn send_beacon_now(&self) -> bool {
+        let (in_flight_peer, grid, pwr, caps, narrow, slot) = {
             let st = self.state.lock().unwrap();
             (
+                st.pota_qso.in_flight_peer().map(str::to_owned),
                 st.config.grid.clone(),
                 st.config.pwr_dbm,
                 st.config.beacon_caps,
@@ -6407,6 +6427,13 @@ impl AppController {
                 st.active_slot_hz,
             )
         };
+        if let Some(peer) = in_flight_peer {
+            self.state.lock().unwrap().set_last_notice(format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX before sending a beacon."
+            ));
+            (self.wake_ui)();
+            return false;
+        }
         self.send_cmd_async(ControlCmd::BeaconTx {
             grid: if grid.is_empty() { None } else { Some(grid) },
             pwr_dbm: Some(pwr),
@@ -6414,6 +6441,7 @@ impl AppController {
             narrow: Some(narrow),
             carrier_hz: Some(slot),
         });
+        true
     }
 
     /// fix11: change a few Setup fields in memory now; returns what the background save needs.
@@ -10166,6 +10194,12 @@ impl AppController {
                 .unwrap_or(false)
             {
                 st.set_last_notice("Already connected to a peer — disconnect before starting Auto-CQ.");
+                (self.wake_ui)();
+                return;
+            }
+            if st.config.pota_qso.effective_role() == crate::pota_qso::FieldQsoRole::Hunter {
+                st.set_last_notice("Switch Role to Activator before starting Auto-CQ.");
+                drop(st);
                 (self.wake_ui)();
                 return;
             }

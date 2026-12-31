@@ -1276,7 +1276,19 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat, narrow_only_now) = {
+        let (
+            heard_calls,
+            link_state,
+            chat_msgs,
+            transfers,
+            active_slot,
+            auto_cq,
+            daemon_connected,
+            link_status_for_chat,
+            narrow_only_now,
+            fast_qso_in_flight,
+            is_hunter_role,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             let narrow_only_now = st.effective_narrow_only();
             (
@@ -1289,6 +1301,8 @@ impl OhfGuiApp {
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
                 st.link_status.clone(),
                 narrow_only_now,
+                st.pota_qso.in_flight_peer().map(str::to_owned),
+                st.config.pota_qso.effective_role() == ohf_app::FieldQsoRole::Hunter,
             )
         };
         sync_connect_gear_for_mode(
@@ -1415,7 +1429,20 @@ impl OhfGuiApp {
                     .desired_width(195.0)
                     .hint_text("CQ message..."),
             );
-            if ui.button("Send CQ").clicked() {
+            let chat_qso_lock_tip = fast_qso_in_flight.as_ref().map(|p| {
+                format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX on Tab 2."
+                )
+            });
+            if ui
+                .add_enabled(fast_qso_in_flight.is_none(), egui::Button::new("Send CQ"))
+                .on_disabled_hover_text(
+                    chat_qso_lock_tip
+                        .as_deref()
+                        .unwrap_or("Fast-QSO TX is in progress."),
+                )
+                .clicked()
+            {
                 let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
                 self.ctrl.send_dgram(
                     "CQ",
@@ -1442,13 +1469,20 @@ impl OhfGuiApp {
                 }
             } else if ui
                 .add_enabled(
-                    daemon_connected && !is_conn,
+                    daemon_connected && !is_conn && fast_qso_in_flight.is_none() && !is_hunter_role,
                     egui::Button::new("Auto-CQ"),
                 )
                 .on_hover_text(format!(
                     "Periodically transmit CQ every {}s with automatic timeout after {} min",
                     self.auto_cq_interval_sec, self.auto_cq_timeout_min
                 ))
+                .on_disabled_hover_text(if let Some(tip) = &chat_qso_lock_tip {
+                    tip.as_str()
+                } else if is_hunter_role {
+                    "Switch Role to Activator on Tab 2 before starting Auto-CQ."
+                } else {
+                    "Connect the modem and return to IDLE before starting Auto-CQ."
+                })
                 .on_disabled_hover_text(if !daemon_connected {
                     "Start the modem in Setup first"
                 } else {
@@ -2146,6 +2180,15 @@ impl OhfGuiApp {
                 .request_repaint_after(std::time::Duration::from_secs(1));
         }
 
+        let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
+        let any_tx_in_flight = in_flight_peer.is_some();
+        let in_flight_tip = match &in_flight_peer {
+            Some(p) => format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Cancel TX."
+            ),
+            None => "Fast-QSO transmission is in progress.".into(),
+        };
+
         // Field / POTA / SOTA Fast-QSO Mode Strip
         let mut pota_cfg_changed = false;
         ui.horizontal_wrapped(|ui| {
@@ -2264,9 +2307,13 @@ impl OhfGuiApp {
                 }
             }
             if pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
-                let spot_armed = self
-                    .pota_spot_confirm_until
-                    .is_some_and(|t| std::time::Instant::now() <= t);
+                if any_tx_in_flight {
+                    self.pota_spot_confirm_until = None;
+                }
+                let spot_armed = !any_tx_in_flight
+                    && self
+                        .pota_spot_confirm_until
+                        .is_some_and(|t| std::time::Instant::now() <= t);
                 if !spot_armed {
                     self.pota_spot_confirm_until = None;
                 }
@@ -2281,10 +2328,11 @@ impl OhfGuiApp {
                     egui::Button::new("Spot (OHFD30)")
                 };
                 if ui
-                    .add(spot_btn)
+                    .add_enabled(!any_tx_in_flight, spot_btn)
                     .on_hover_text(
                         "2-click confirmed OHFD30 Schema 5 Self-Spot (28s burst in 2500–2700 Hz sub-band with your RF frequency & park ref)",
                     )
+                    .on_disabled_hover_text(&in_flight_tip)
                     .clicked()
                 {
                     if spot_armed {
@@ -2332,8 +2380,13 @@ impl OhfGuiApp {
                 self.ctrl.state.lock().unwrap().active_slot_hz = USB_CARRIER_HZ;
             }
             ui.separator();
-            if ui.button("Send Micro-Beacon").clicked() {
-                self.ctrl.send_beacon_now();
+            if ui
+                .add_enabled(!any_tx_in_flight, egui::Button::new("Send Micro-Beacon"))
+                .on_hover_text("Transmit a short micro-beacon on the active slot")
+                .on_disabled_hover_text(&in_flight_tip)
+                .clicked()
+            {
+                let _ = self.ctrl.send_beacon_now();
             }
             if let Some((pill_text, pill_state)) = &guidance.status_pill {
                 ui.separator();
@@ -2504,14 +2557,6 @@ impl OhfGuiApp {
             && pileup
                 .iter()
                 .any(|p| !ohf_app::same_station_callsign(&p.call, &tu_target_call));
-        let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
-        let any_tx_in_flight = in_flight_peer.is_some();
-        let in_flight_tip = match &in_flight_peer {
-            Some(p) => format!(
-                "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Cancel TX."
-            ),
-            None => "Fast-QSO transmission is in progress.".into(),
-        };
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
