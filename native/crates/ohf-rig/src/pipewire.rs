@@ -381,15 +381,19 @@ pub fn format_alsa_pipewire_pcm(node_name: &str) -> Result<String, AudioError> {
 
 fn strip_explicit_pipewire_prefix(query: &str) -> Option<&str> {
     let q = query.trim();
-    let rest = if q.len() >= PIPEWIRE_ID_PREFIX.len()
-        && q[..PIPEWIRE_ID_PREFIX.len()].eq_ignore_ascii_case(PIPEWIRE_ID_PREFIX)
+    let rest = if q
+        .get(..PIPEWIRE_ID_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(PIPEWIRE_ID_PREFIX))
     {
         &q[PIPEWIRE_ID_PREFIX.len()..]
     } else {
         return None;
     };
     let rest = rest.trim();
-    let rest = if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("node=") {
+    let rest = if rest
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("node="))
+    {
         &rest[5..]
     } else {
         rest
@@ -465,7 +469,10 @@ pub(crate) fn parse_explicit_alsa_pcm(query: &str) -> Option<Result<String, Audi
         return Some(Ok("sysdefault".to_owned()));
     }
     for &prefix in ALSA_EXPLICIT_PCM_PREFIXES {
-        if base.len() >= prefix.len() && base[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if base
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
             let rest = base[prefix.len()..].trim();
             if rest.is_empty() {
                 return Some(Err(AudioError::DeviceNotFound(format!(
@@ -1085,12 +1092,19 @@ mod tests {
             "2",
             "pipewire:alsa_input.usb-CODEC-00",
             "Surround Speakers",
+            "a€CODEC",
+            "Übersicht Audio",
+            "pipewire:€",
         ] {
             assert!(
                 parse_explicit_alsa_pcm(non_explicit).is_none(),
                 "selector {non_explicit:?} must NOT be hijacked by explicit ALSA PCM parser"
             );
         }
+        // Multi-byte UTF-8 selectors must never panic in PipeWire prefix parsing either.
+        assert!(selector_may_be_pipewire("a€CODEC"));
+        assert!(selector_may_be_pipewire("pipewire:€"));
+        assert_eq!(strip_explicit_pipewire_prefix("pipewire:€"), Some("€"));
         // A PipeWire node named "Surround Speakers" is not an ALSA surround51: PCM prefix.
         assert!(selector_may_be_pipewire("Surround Speakers"));
     }

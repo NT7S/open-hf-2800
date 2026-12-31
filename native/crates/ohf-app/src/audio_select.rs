@@ -182,7 +182,10 @@ fn explicit_alsa_pcm_name(saved: &str) -> Option<&str> {
         return Some(base);
     }
     for &prefix in EXPLICIT_ALSA_PCM_PREFIXES {
-        if base.len() >= prefix.len() && base[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        if base
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
             let rest = base[prefix.len()..].trim();
             if !rest.is_empty() && !rest.chars().any(|c| c.is_control()) {
                 return Some(base);
@@ -655,6 +658,12 @@ mod save_tests {
         ));
         assert!(matches!(
             resolve_audio_selection("plughw:CARD=CODEC,DEV=0, PipeWire", &alsa_cards),
+            AudioSelection::Missing { .. }
+        ));
+
+        // Multi-byte UTF-8 selectors must never panic when checking ALSA prefixes.
+        assert!(matches!(
+            resolve_audio_selection("a€CODEC", &alsa_cards),
             AudioSelection::Missing { .. }
         ));
 
