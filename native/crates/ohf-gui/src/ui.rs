@@ -940,12 +940,33 @@ impl OhfGuiApp {
                         "TX gear is per-direction: each station chooses its own outbound gear from the peer's SNR/EVM reports.",
                     );
 
+                    let hud_fast_qso_in_flight = self
+                        .ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned);
                     if ui
-                        .small_button(format!("ID {:.0}s", st.id_due_in_sec))
+                        .add_enabled(
+                            hud_fast_qso_in_flight.is_none(),
+                            egui::Button::new(format!("ID {:.0}s", st.id_due_in_sec)).small(),
+                        )
                         .on_hover_text("Transmit FCC § 97.119 station identification now")
+                        .on_disabled_hover_text(
+                            hud_fast_qso_in_flight
+                                .as_deref()
+                                .map(|p| {
+                                    format!(
+                                        "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX first."
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        )
                         .clicked()
                     {
-                        self.ctrl.id_now();
+                        let _ = self.ctrl.id_now();
                     }
 
                     let tx_check_poor = st.tx_check.is_poor_suspected();
@@ -2590,9 +2611,11 @@ impl OhfGuiApp {
                     .hint_text("+10"),
             );
             if ui
-                .button("Clear")
-                .on_hover_text("Clear Work, Grid, Ref, S, R fields, cooldowns, and completed pills (use Cancel TX to abort an in-flight burst)")
+                .add_enabled(!any_tx_in_flight, egui::Button::new("Clear"))
+                .on_hover_text("Clear Work, Grid, Ref, S, R fields, cooldowns, and completed pills")
+                .on_disabled_hover_text(&in_flight_tip)
                 .clicked()
+                && self.ctrl.clear_active_fast_qso()
             {
                 self.qso_call.clear();
                 self.qso_grid.clear();
@@ -2600,7 +2623,6 @@ impl OhfGuiApp {
                 self.qso_their_sig_info.clear();
                 self.qso_rst_sent.clear();
                 self.qso_rst_rcvd.clear();
-                self.ctrl.clear_active_fast_qso();
             }
 
             let primary_fill = Color32::from_rgb(26, 98, 178);
@@ -3677,13 +3699,36 @@ impl OhfGuiApp {
                         .hint_text("Type roundtable message...")
                         .desired_width((ui.available_width() - 62.0).max(80.0)),
                 );
-                let send = ui.button("Send").clicked()
-                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                let rt_in_flight = self
+                    .ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pota_qso
+                    .in_flight_peer()
+                    .map(str::to_owned);
+                let send_btn = ui
+                    .add_enabled(rt_in_flight.is_none(), egui::Button::new("Send"))
+                    .on_disabled_hover_text(
+                        rt_in_flight
+                            .as_deref()
+                            .map(|p| {
+                                format!(
+                                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX first."
+                                )
+                            })
+                            .unwrap_or_default(),
+                    );
+                let send = send_btn.clicked()
+                    || (rt_in_flight.is_none()
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if send && !self.tg_msg_input.trim().is_empty() {
                     let target = self.tg_active_target.trim().to_owned();
                     let msg = self.tg_msg_input.trim().to_owned();
-                    self.ctrl.send_talkgroup_chat(&target, &msg, None, None);
-                    self.tg_msg_input.clear();
+                    if self.ctrl.send_talkgroup_chat(&target, &msg, None, None) {
+                        self.tg_msg_input.clear();
+                    }
                 }
             });
 

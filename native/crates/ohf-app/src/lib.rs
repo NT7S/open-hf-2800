@@ -4835,6 +4835,23 @@ winlink_enabled = true
         ctrl.send_dgram("W1AW", "hi", ohf_proto::StreamId::Chat as u8, Some("N1".into()), Some(1150.0));
         assert!(ctrl.send_pota_ohfd_self_spot().is_err(), "self-spot must refuse during Chase wait");
         assert!(!ctrl.send_beacon_now(), "micro-beacon must refuse during Chase wait");
+        assert!(!ctrl.id_now(), "CW ID must refuse during Chase wait");
+        assert!(
+            !ctrl.send_talkgroup_chat("#PNWNET", "hi", None, None),
+            "talkgroup send must refuse during Chase wait"
+        );
+        let tg_before = ctrl.state.lock().unwrap().talkgroup_feed.len();
+        ctrl.send_ohfd_beacon("OHFD30", None);
+        assert!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .last_notice
+                .as_deref()
+                .is_some_and(|n| n.contains("K7WAIT") && n.contains("OHFD")),
+            "OHFD beacon must refuse during Chase wait"
+        );
+        assert_eq!(ctrl.state.lock().unwrap().talkgroup_feed.len(), tg_before);
         assert!(ctrl.send_fast_qso_tu_next("K7WAIT").is_none());
         ctrl.send_fast_qso_turn("K7NEXT", "EXCH", "", None, Some(1700.0), "", "", "", "", "");
         assert!(

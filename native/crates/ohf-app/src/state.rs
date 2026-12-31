@@ -4536,7 +4536,27 @@ impl AppController {
         });
     }
 
+    /// Returns `Some(reason)` (and posts a UI notice) if a Fast-QSO burst / Chase `rv=3` ACK wait
+    /// is currently in-flight, preventing unrelated TX paths from keying over it.
+    fn reject_if_fast_qso_in_flight(&self, action: &str) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        let peer = st.pota_qso.in_flight_peer()?.to_owned();
+        let msg = format!(
+            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX before {action}."
+        );
+        st.set_last_notice(msg.clone());
+        drop(st);
+        (self.wake_ui)();
+        Some(msg)
+    }
+
     pub fn connect_peer(&self, peer: String, gear: Option<String>, carrier_hz: Option<f32>) {
+        if self
+            .reject_if_fast_qso_in_flight("connecting to a peer")
+            .is_some()
+        {
+            return;
+        }
         self.stop_auto_cq("Connecting to peer");
         self.stop_ohfd_repeat("Connecting to peer", false);
         self.stop_ohfd_hop("Connecting to peer", false);
@@ -6042,6 +6062,9 @@ impl AppController {
     }
 
     pub fn send_file(&self, path: &Path) {
+        if self.reject_if_fast_qso_in_flight("sending a file").is_some() {
+            return;
+        }
         // Check the size before reading a possibly huge file; a missing file falls through to `fs::read`.
         let size_check = fs::metadata(path).map(|m| check_file_size_limit(m.len()));
         if let Ok(Err(e)) = size_check {
@@ -6067,6 +6090,9 @@ impl AppController {
     }
 
     pub fn send_file_bytes(&self, name: &str, raw: &[u8], path_str: Option<String>) {
+        if self.reject_if_fast_qso_in_flight("sending a file").is_some() {
+            return;
+        }
         let is_connected = self
             .state
             .lock()
@@ -6401,7 +6427,10 @@ impl AppController {
         self.send_cmd_async(ControlCmd::TxCancel { seq, kind });
     }
 
-    pub fn id_now(&self) {
+    pub fn id_now(&self) -> bool {
+        if self.reject_if_fast_qso_in_flight("sending CW ID").is_some() {
+            return false;
+        }
         let cw = {
             let st = self.state.lock().unwrap();
             st.link_status
@@ -6413,6 +6442,7 @@ impl AppController {
             text: String::new(),
             cw,
         });
+        true
     }
 
     pub fn send_beacon_now(&self) -> bool {
@@ -6817,6 +6847,12 @@ impl AppController {
     }
 
     pub fn ptt_test(&self, duration_ms: u16) {
+        if self
+            .reject_if_fast_qso_in_flight("running a PTT test")
+            .is_some()
+        {
+            return;
+        }
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
     }
 
@@ -6880,6 +6916,12 @@ impl AppController {
     pub fn calibrate_tx_with_duration(&self, mode: CalibrateMode, duration_sec: f32) {
         if mode == CalibrateMode::Stop {
             self.stop_calibrate_tx();
+            return;
+        }
+        if self
+            .reject_if_fast_qso_in_flight("starting TX calibration")
+            .is_some()
+        {
             return;
         }
         let gain = self.state.lock().unwrap().config.tx_gain.clamp(0.05, 1.0);
@@ -7089,11 +7131,17 @@ impl AppController {
         text: &str,
         gear: Option<String>,
         carrier_hz: Option<f32>,
-    ) {
+    ) -> bool {
         let trimmed = text.trim();
         let raw_g = group.trim();
         if trimmed.is_empty() || raw_g.is_empty() {
-            return;
+            return false;
+        }
+        if self
+            .reject_if_fast_qso_in_flight("sending a talkgroup message")
+            .is_some()
+        {
+            return false;
         }
         let norm_g = if raw_g.starts_with('#') {
             raw_g.to_ascii_uppercase()
@@ -7133,6 +7181,7 @@ impl AppController {
             max_retries: None,
             retry_timeout_sec: None,
         });
+        true
     }
 
     pub fn set_relay_enabled(&self, enabled: bool) {
@@ -7183,6 +7232,12 @@ impl AppController {
     }
 
     pub fn relay_last_talkgroup(&self, group: Option<String>) {
+        if self
+            .reject_if_fast_qso_in_flight("relaying a talkgroup message")
+            .is_some()
+        {
+            return;
+        }
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -7227,6 +7282,12 @@ impl AppController {
         compress: bool,
         carrier_hz: Option<f32>,
     ) {
+        if self
+            .reject_if_fast_qso_in_flight("sending a bulletin")
+            .is_some()
+        {
+            return;
+        }
         if bytes.is_empty() {
             self.state.lock().unwrap().set_last_notice("Bulletin payload is empty.");
             (self.wake_ui)();
@@ -7325,6 +7386,12 @@ impl AppController {
         gear: Option<String>,
         carrier_hz: Option<f32>,
     ) {
+        if self
+            .reject_if_fast_qso_in_flight("requesting bulletin fills")
+            .is_some()
+        {
+            return;
+        }
         let orig_u = orig.trim().to_ascii_uppercase();
         let dst_u = dst.trim().to_ascii_uppercase();
         let conn = self.conn.lock().unwrap().clone();
@@ -7382,6 +7449,12 @@ impl AppController {
         gear: Option<String>,
         carrier_hz: Option<f32>,
     ) {
+        if self
+            .reject_if_fast_qso_in_flight("sending bulletin fills")
+            .is_some()
+        {
+            return;
+        }
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -7448,6 +7521,12 @@ impl AppController {
         reason: Option<String>,
         confirmed: bool,
     ) {
+        if self
+            .reject_if_fast_qso_in_flight("proposing coordinated QSY")
+            .is_some()
+        {
+            return;
+        }
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
@@ -7664,6 +7743,12 @@ impl AppController {
         payload: serde_json::Value,
         offset_hz: Option<f32>,
     ) {
+        if self
+            .reject_if_fast_qso_in_flight("transmitting an OHFD frame")
+            .is_some()
+        {
+            return;
+        }
         let (callsign, grid, pwr_dbm, backoff_db, repeat_active, hop_active) = {
             let st = self.state.lock().unwrap();
             (
@@ -7796,6 +7881,12 @@ impl AppController {
         let is_connected = self.conn.lock().unwrap().is_some();
 
         // Pre-flight validation under state lock (same safety gates as single-shot OHFD_TX).
+        if self
+            .reject_if_fast_qso_in_flight("starting OHFD repeat")
+            .is_some()
+        {
+            return;
+        }
         {
             let mut st = self.state.lock().unwrap();
             let callsign = st.config.callsign.trim().to_ascii_uppercase();
@@ -8547,6 +8638,13 @@ impl AppController {
                 );
             if st.is_tx_active() || ls.ohfd_tx_active || repeat_in_tx {
                 st.set_last_notice("Wait for active TX / calibration to finish before starting band hopping.");
+                (self.wake_ui)();
+                return;
+            }
+            if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                st.set_last_notice(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX before starting band hopping."
+                ));
                 (self.wake_ui)();
                 return;
             }

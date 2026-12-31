@@ -262,6 +262,7 @@ fn show_deep_snr_tab_contents(
         hop_snap,
         mut hop_cfg,
         has_live_cat,
+        fast_qso_in_flight,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -321,6 +322,7 @@ fn show_deep_snr_tab_contents(
             st.ohfd_hop.clone(),
             hcfg,
             ls.and_then(|l| l.cat_live).unwrap_or(false),
+            st.pota_qso.in_flight_peer().map(str::to_owned),
         )
     };
     let repeat_active = repeat_snap.active;
@@ -847,12 +849,24 @@ fn show_deep_snr_tab_contents(
                 && !tx_active
                 && !repeat_active
                 && !hop_active
+                && fast_qso_in_flight.is_none()
                 && tab.tx_offset_err.is_none();
+            let tx_disabled_tip = fast_qso_in_flight
+                .as_deref()
+                .map(|p| {
+                    format!(
+                        "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX on Tab 2."
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "Connect the modem and stop any active OHFD TX/repeat/hop first.".into()
+                });
             if ui
                 .add_enabled(can_tx, egui::Button::new("Transmit"))
                 .on_hover_text(
                     "Transmit a single asynchronous Deep-SNR frame on the configured sub-band",
                 )
+                .on_disabled_hover_text(tx_disabled_tip)
                 .clicked()
             {
                 let off = {

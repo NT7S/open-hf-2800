@@ -669,8 +669,21 @@ impl TuiApp {
                 return true;
             }
             KeyCode::F(9) => {
-                self.ctrl.id_now();
-                self.set_notice("CW ID TX requested.", false);
+                if self.ctrl.id_now() {
+                    self.set_notice("CW ID TX requested.", false);
+                } else {
+                    let msg = self
+                        .ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_notice
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "Fast-QSO TX is in progress — wait or run /cancel.".into()
+                        });
+                    self.set_notice(msg, true);
+                }
                 return true;
             }
             KeyCode::F(10) => {

@@ -122,6 +122,18 @@ pub fn execute_input_line(
         "/quit" | "/q" | "/exit" => CommandOutcome::Quit,
 
         "/connect" | "/c" => {
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let Some(peer_raw) = rest.first() else {
                 return CommandOutcome::Error("Usage: /connect <CALLSIGN> [GEAR] [CARRIER_HZ]".into());
             };
@@ -161,6 +173,18 @@ pub fn execute_input_line(
         }
 
         "/file" => {
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let path_str = line["/file".len()..].trim();
             if path_str.is_empty() {
                 return CommandOutcome::Error("Usage: /file <path-to-file>".into());
@@ -752,6 +776,18 @@ pub fn execute_input_line(
                             }
                         }
                         "start" | "on" => {
+                            if let Some(peer) = ctrl
+                                .state
+                                .lock()
+                                .unwrap()
+                                .pota_qso
+                                .in_flight_peer()
+                                .map(str::to_owned)
+                            {
+                                return CommandOutcome::Error(format!(
+                                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                                ));
+                            }
                             let confirmed = rest
                                 .get(2)
                                 .map(|s| {
@@ -1244,6 +1280,18 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested OHFD TX abort & stopped repeat...".into())
                 }
                 "tx" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let (tier, note_start) = match rest.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
                         Some("OHFD30" | "D30" | "30") => ("OHFD30", 2),
                         Some("OHFD60" | "D60" | "60") => ("OHFD60", 2),
@@ -1736,8 +1784,20 @@ pub fn execute_input_line(
                 return CommandOutcome::Error("Usage: /say <#GROUP> <message>".into());
             }
             let text = rest[1..].join(" ");
-            ctrl.send_talkgroup_chat(group, &text, None, None);
-            CommandOutcome::Notice(format!("Queued roundtable message to {group}."))
+            if ctrl.send_talkgroup_chat(group, &text, None, None) {
+                CommandOutcome::Notice(format!("Queued roundtable message to {group}."))
+            } else {
+                let msg = ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .last_notice
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Fast-QSO TX is in progress — wait for ACK/timeout or run /cancel.".into()
+                    });
+                CommandOutcome::Error(msg)
+            }
         }
 
         "/relay" => {
@@ -1752,6 +1812,18 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Disabling attended 1-hop relay...".into())
                 }
                 "last" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let group = rest.get(1).map(|s| (*s).to_owned());
                     ctrl.relay_last_talkgroup(group);
                     CommandOutcome::Notice("Requesting manual 1-hop relay of last message...".into())
@@ -1887,8 +1959,20 @@ pub fn execute_input_line(
         }
 
         "/id" => {
-            ctrl.id_now();
-            CommandOutcome::Notice("CW ID TX requested.".into())
+            if ctrl.id_now() {
+                CommandOutcome::Notice("CW ID TX requested.".into())
+            } else {
+                let msg = ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .last_notice
+                    .clone()
+                    .unwrap_or_else(|| {
+                        "Fast-QSO TX is in progress — wait for ACK/timeout or run /cancel.".into()
+                    });
+                CommandOutcome::Error(msg)
+            }
         }
 
         "/hold" => {
@@ -3458,6 +3542,18 @@ mod tests {
         ));
         assert!(matches!(
             execute_input_line("/beacon", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/id", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd tx OHFD30", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/say #PNWNET hi", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("K7HUNT")
         ));
         assert!(matches!(
