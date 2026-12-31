@@ -249,6 +249,18 @@ pub fn execute_input_line(
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let msg_body = line["/cq".len()..].trim();
             let (call, grid, cq_tmpl, gear, pota_cfg) = {
                 let st = ctrl.state.lock().unwrap();
@@ -265,18 +277,6 @@ pub fn execute_input_line(
                 )
             };
             if msg_body.is_empty() && pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
-                if let Some(peer) = ctrl
-                    .state
-                    .lock()
-                    .unwrap()
-                    .pota_qso
-                    .in_flight_peer()
-                    .map(str::to_owned)
-                {
-                    return CommandOutcome::Error(format!(
-                        "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
-                    ));
-                }
                 ctrl.send_fast_qso_cq(Some(active_slot_hz));
                 let preview = ohf_app::format_field_cq_text(&pota_cfg, &cq_tmpl, &call, &grid);
                 return CommandOutcome::Notice(format!(
@@ -307,6 +307,18 @@ pub fn execute_input_line(
                 Some("start" | "on") | None => {
                     if let Some(err) = missing_callsign_error(ctrl) {
                         return err;
+                    }
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
                     }
                     let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear, field_mode, field_role) = {
                         let st = ctrl.state.lock().unwrap();
@@ -346,18 +358,6 @@ pub fn execute_input_line(
                             return CommandOutcome::Error(
                                 "Switch Role to Activator (/role activator) before starting Field Auto-CQ.".into(),
                             );
-                        }
-                        if let Some(peer) = ctrl
-                            .state
-                            .lock()
-                            .unwrap()
-                            .pota_qso
-                            .in_flight_peer()
-                            .map(str::to_owned)
-                        {
-                            return CommandOutcome::Error(format!(
-                                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
-                            ));
                         }
                         ctrl.start_fast_qso_auto_cq(
                             active_slot_hz,
@@ -2167,8 +2167,19 @@ pub fn execute_input_line(
             let mut cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
             match arg.to_ascii_lowercase().as_str() {
                 "clear" => {
-                    ctrl.clear_active_fast_qso();
-                    return CommandOutcome::Notice("Cleared active Quick-ACK status.".into());
+                    if ctrl.clear_active_fast_qso() {
+                        return CommandOutcome::Notice("Cleared active Quick-ACK status.".into());
+                    }
+                    let msg = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .last_notice
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "Fast-QSO TX is still in progress — run /cancel to abort it.".into()
+                        });
+                    return CommandOutcome::Error(msg);
                 }
                 "on" | "true" | "1" => cfg.set_effective_quick_ack(true),
                 "off" | "false" | "0" => cfg.set_effective_quick_ack(false),
@@ -2262,7 +2273,7 @@ pub fn execute_input_line(
             };
             if let Some(peer) = in_flight_peer {
                 return CommandOutcome::Error(format!(
-                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is already in progress — wait or run /qack clear."
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is already in progress — wait or run /cancel."
                 ));
             }
             if hunter_awaiting_rr73 {
@@ -2313,7 +2324,7 @@ pub fn execute_input_line(
                 .map(str::to_owned)
             {
                 return CommandOutcome::Error(format!(
-                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
                 ));
             }
             let call = rest
@@ -2348,7 +2359,7 @@ pub fn execute_input_line(
                 .map(str::to_owned)
             {
                 return CommandOutcome::Error(format!(
-                    "Waiting for {peer}'s ACK — let it finish before /tunext (or run /qack clear)."
+                    "Waiting for {peer}'s ACK — let it finish before /tunext (or run /cancel)."
                 ));
             }
             let cur = rest
@@ -3208,13 +3219,26 @@ mod tests {
             auto_logged: false,
             started_utc: chrono::Utc::now(),
         });
+        // Grok PR #185 Medium: /qack clear must NOT drop an in-flight WaitingAck without canceling it.
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("W1AW") && s.contains("/cancel")
+        ));
+        assert!(
+            ctrl.state.lock().unwrap().pota_qso.active.is_some(),
+            "/qack clear must preserve in-flight WaitingAck until canceled or finished"
+        );
+        assert!(matches!(
+            execute_input_line("/cancel 42", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("42")
+        ));
         assert!(matches!(
             execute_input_line("/qack clear", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("Cleared")
         ));
         assert!(
             ctrl.state.lock().unwrap().pota_qso.active.is_none(),
-            "/qack clear must clear pota_qso.active"
+            "/qack clear must clear terminal/canceled pota_qso.active"
         );
         assert!(matches!(
             execute_input_line("/dismiss w1aw", &ctrl, 1150.0),
@@ -3369,14 +3393,23 @@ mod tests {
             execute_input_line("/work K7HUNT", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("already in progress")
         ));
-        // Grok PR #185 High #1: while K7HUNT is WaitingAck, /cq, /autocq, /tunext, /rr73, and
-        // /work <other> MUST all refuse rather than abandoning the in-flight Chase wait.
+        // Grok PR #185 High #1 (rounds 1 & 2) & Medium: while K7HUNT is WaitingAck,
+        // /cq, /cq hello, /autocq (Field and custom), /tunext, /rr73, /work <other>, and
+        // /qack clear MUST all refuse rather than abandoning the in-flight Chase wait.
         assert!(matches!(
             execute_input_line("/cq", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("K7HUNT")
         ));
         assert!(matches!(
+            execute_input_line("/cq hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
             execute_input_line("/autocq start 30 10", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10 hello", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("K7HUNT")
         ));
         assert!(matches!(
@@ -3390,6 +3423,24 @@ mod tests {
         assert!(matches!(
             execute_input_line("/work K7OTHER", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT") && s.contains("/cancel")
+        ));
+        // /cq MUST still be refused after /qack clear until /cancel aborts the burst!
+        assert!(matches!(
+            execute_input_line("/cq", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        // Canceling seq 77 unlocks /qack clear cleanly.
+        assert!(matches!(
+            execute_input_line("/cancel 77", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("77")
+        ));
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("Cleared")
         ));
 
         // Grok PR #185 Medium #1: Classic 3-turn Hunter /work refuses while awaiting RR73 and

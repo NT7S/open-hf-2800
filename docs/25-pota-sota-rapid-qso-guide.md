@@ -144,7 +144,7 @@ flowchart TD
 | Tail-end next caller | **`TU + Next (<CALL>)`** | `t` or `/tunext` |
 | Dismiss pileup row | **`×`** on pileup row | `x` (selected/top) or `/dismiss <CALL>` |
 | Optional / Classic RR73 | **`RR73`** | `r` or `/rr73 <CALL>` |
-| Clear inputs & ACK pill | **`Clear`** (non-destructive, does not cancel TX) | `/qack clear` (`Shift+C` also clears Heard & Pileup lists) |
+| Clear inputs & ACK pill | **`Clear`** (clears fields/cooldowns; use **`Cancel TX`** to abort an in-flight burst) | `/qack clear` (`Shift+C` also clears Heard & Pileup; `/cancel` aborts in-flight TX) |
 | Undo last Auto-Log | **`Undo <CALL>`** | `u` or `/autolog undo` |
 | `OHFD30` Self-Spot | **`Spot (OHFD30)`** (2-click) | `p` (2-press) or `/spot confirm` |
 

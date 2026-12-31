@@ -4821,23 +4821,43 @@ winlink_enabled = true
             });
         }
 
-        // High #1: CQ, Auto-CQ, TU+Next, and EXCH to another caller MUST NOT abandon K7WAIT.
+        // High #1 (round 1 & 2): CQ, Auto-CQ (Field and custom), TU+Next, EXCH, and StreamId::Qso
+        // send_dgram (Send QSO Burst / `/cq hello`) MUST NOT abandon K7WAIT or transmit during
+        // Chase ACK wait; Clear MUST NOT drop the Chase lock without canceling the burst.
+        let chat_before_locks = ctrl.state.lock().unwrap().chat.len();
         ctrl.send_fast_qso_cq(Some(1150.0));
         ctrl.start_fast_qso_auto_cq(1150.0, 30, 10, true);
+        ctrl.start_auto_cq("hello".into(), ohf_proto::StreamId::Qso as u8, "N1".into(), 1150.0, 30, 10, true);
+        ctrl.send_dgram("CQ", "hello", ohf_proto::StreamId::Qso as u8, Some("N1".into()), Some(1150.0));
         assert!(ctrl.send_fast_qso_tu_next("K7WAIT").is_none());
         ctrl.send_fast_qso_turn("K7NEXT", "EXCH", "", None, Some(1700.0), "", "", "", "", "");
+        assert!(
+            !ctrl.clear_active_fast_qso(),
+            "Clear must not drop an in-flight Chase lock without canceling the daemon burst"
+        );
+        // Subsequent CQ after non-destructive Clear must still be refused!
+        ctrl.send_fast_qso_cq(Some(1150.0));
         {
             let mut st = ctrl.state.lock().unwrap();
             assert!(!st.auto_cq.active);
             assert_eq!(
+                st.chat.len(),
+                chat_before_locks,
+                "no QSO burst or custom CQ may transmit while K7WAIT is in-flight"
+            );
+            assert_eq!(
                 st.pota_qso.active.as_ref().map(|a| a.peer_call.as_str()),
                 Some("K7WAIT"),
-                "in-flight Chase wait for K7WAIT must not be replaced by CQ/Auto-CQ/TU+Next/EXCH"
+                "in-flight Chase wait for K7WAIT must not be replaced by CQ/Auto-CQ/TU+Next/EXCH/Clear"
             );
             // Late DgramAck for K7WAIT still arrives and auto-logs K7WAIT cleanly!
             st.apply_dgram_ack_to_active("K7WAIT", 88, true, Some(11.0), None, None);
             assert!(st.qso_log.iter().any(|e| e.call == "K7WAIT"));
         }
+        assert!(
+            ctrl.clear_active_fast_qso(),
+            "Clear succeeds once K7WAIT is no longer in-flight"
+        );
 
         // High #2: stop-on-reply bumps auto_cq_gen so a racing worker tick cannot transmit
         // or clear a QSO that just started.

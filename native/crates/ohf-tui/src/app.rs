@@ -1196,12 +1196,19 @@ impl TuiApp {
             KeyCode::Char('C') => {
                 self.ctrl.clear_heard();
                 self.ctrl.clear_pota_pileup();
-                self.ctrl.clear_active_fast_qso();
+                let cleared_active = self.ctrl.clear_active_fast_qso();
                 self.heard_selected = 0;
-                self.set_notice(
-                    "Cleared heard stations, pileup queue, and active Quick-ACK.",
-                    false,
-                );
+                if cleared_active {
+                    self.set_notice(
+                        "Cleared heard stations, pileup queue, and active Quick-ACK.",
+                        false,
+                    );
+                } else {
+                    self.set_notice(
+                        "Cleared heard/pileup; in-flight Fast-QSO kept (run /cancel to abort TX).",
+                        true,
+                    );
+                }
                 true
             }
             KeyCode::Char('w') => {

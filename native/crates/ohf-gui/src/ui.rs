@@ -2355,6 +2355,22 @@ impl OhfGuiApp {
                     }
                 };
                 pill(ui, pill_text, bg, fg);
+                if let Some(a) = active_fast_qso.as_ref().filter(|a| a.phase.is_in_flight()) {
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel TX").color(Color32::from_rgb(255, 205, 205)),
+                    )
+                    .small()
+                    .fill(Color32::from_rgb(122, 34, 34));
+                    if ui
+                        .add(cancel_btn)
+                        .on_hover_text(
+                            "Cancel this in-flight Fast-QSO burst / Chase RV3 retry in the modem",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.cancel_pending_tx(a.tx_seq, Some("DGRAM".into()));
+                    }
+                }
             }
         });
         if !slots_active {
@@ -2488,6 +2504,14 @@ impl OhfGuiApp {
             && pileup
                 .iter()
                 .any(|p| !ohf_app::same_station_callsign(&p.call, &tu_target_call));
+        let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
+        let any_tx_in_flight = in_flight_peer.is_some();
+        let in_flight_tip = match &in_flight_peer {
+            Some(p) => format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Cancel TX."
+            ),
+            None => "Fast-QSO transmission is in progress.".into(),
+        };
         ui.horizontal_wrapped(|ui| {
             ui.label("Work:");
             ui.add(
@@ -2522,7 +2546,7 @@ impl OhfGuiApp {
             );
             if ui
                 .button("Clear")
-                .on_hover_text("Clear Work, Grid, Ref, S, R fields and dismiss the active Quick-ACK status pill")
+                .on_hover_text("Clear Work, Grid, Ref, S, R fields, cooldowns, and completed pills (use Cancel TX to abort an in-flight burst)")
                 .clicked()
             {
                 self.qso_call.clear();
@@ -2539,14 +2563,6 @@ impl OhfGuiApp {
             let dimmed_text = Color32::from_rgb(138, 152, 170);
             let qack_on = pota_cfg.effective_quick_ack();
             let is_hunter = pota_cfg.effective_role() == ohf_app::FieldQsoRole::Hunter;
-            let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
-            let any_tx_in_flight = in_flight_peer.is_some();
-            let in_flight_tip = match &in_flight_peer {
-                Some(p) => format!(
-                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Clear to override."
-                ),
-                None => "Fast-QSO transmission is in progress.".into(),
-            };
 
             // CQ + Field-Aware Auto-CQ (Activator / Casual); always show Stop Auto-CQ if active
             if !is_hunter {
@@ -2962,7 +2978,19 @@ impl OhfGuiApp {
                     .desired_width(240.0)
                     .hint_text("Free-text QSO exchange on active slot..."),
             );
-            if ui.button("Send QSO Burst").clicked() && !self.qso_custom_msg.trim().is_empty() {
+            if ui
+                .add_enabled(
+                    !any_tx_in_flight && !self.qso_custom_msg.trim().is_empty(),
+                    egui::Button::new("Send QSO Burst"),
+                )
+                .on_hover_text("Transmit free-text QSO burst on the active slot")
+                .on_disabled_hover_text(if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Enter a free-text QSO message first."
+                })
+                .clicked()
+            {
                 let dst = if self.qso_call.trim().is_empty() {
                     "CQ"
                 } else {

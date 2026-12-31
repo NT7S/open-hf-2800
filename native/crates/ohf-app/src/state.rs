@@ -4754,6 +4754,16 @@ impl AppController {
                     return false;
                 }
             }
+            if stream_id == ohf_proto::StreamId::Qso as u8 {
+                if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                    st.set_last_notice(format!(
+                        "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
+                    ));
+                    drop(st);
+                    (self.wake_ui)();
+                    return false;
+                }
+            }
             let mc = st.config.callsign.clone();
             let epoch = st.conn_epoch;
             // Match `engine.rs` send_datagram carrier selection: narrow gears honor explicit
@@ -4981,14 +4991,36 @@ impl AppController {
         (self.wake_ui)();
     }
 
-    pub fn clear_active_fast_qso(&self) {
+    /// Clear non-in-flight Fast-QSO state (completed pills, standby cooldowns, and idle/terminal
+    /// active status). Never drops an in-flight Chase ACK wait without canceling the daemon burst;
+    /// returns `true` if active state was cleared or `false` if an in-flight TX was preserved.
+    pub fn clear_active_fast_qso(&self) -> bool {
         let mut st = self.state.lock().unwrap();
-        st.pota_qso.active = None;
         st.pota_qso.clear_hunter_standby();
         st.pota_qso.activator_cooldown_until = None;
         st.pota_qso.clear_completed();
+        let in_flight = st
+            .pota_qso
+            .active
+            .as_ref()
+            .filter(|a| a.phase.is_in_flight())
+            .map(|a| (a.peer_call.clone(), a.tx_seq));
+        let cleared = if let Some((peer, seq)) = in_flight {
+            let cancel_hint = match seq {
+                Some(s) => format!("cancel TX #{s} (/cancel {s})"),
+                None => "cancel TX (/cancel all)".into(),
+            };
+            st.set_last_notice(format!(
+                "Fast-QSO TX to {peer} is still in progress — wait for ACK/timeout or {cancel_hint}."
+            ));
+            false
+        } else {
+            st.pota_qso.active = None;
+            true
+        };
         drop(st);
         (self.wake_ui)();
+        cleared
     }
 
     /// Send a Rapid / Field QSO `CQ` burst on `StreamId::Qso` (compact CBOR in Field mode when
@@ -5018,7 +5050,7 @@ impl AppController {
             }
             if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
                 st.set_last_notice(format!(
-                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or click Clear to override."
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
                 ));
                 drop(st);
                 (self.wake_ui)();
@@ -5121,7 +5153,7 @@ impl AppController {
         } {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice(format!(
-                "Fast-QSO TX / Chase RV3 ACK wait to {in_flight_peer} is in progress — wait for ACK/timeout or click Clear to override."
+                "Fast-QSO TX / Chase RV3 ACK wait to {in_flight_peer} is in progress — wait for ACK/timeout or cancel TX first."
             ));
             drop(st);
             (self.wake_ui)();
@@ -5411,7 +5443,7 @@ impl AppController {
         if let Some(peer) = in_flight_peer {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice(format!(
-                "Waiting for {peer}'s ACK — let it finish before TU + Next (or click Clear to override)."
+                "Waiting for {peer}'s ACK — let it finish before TU + Next (or cancel TX first)."
             ));
             drop(st);
             (self.wake_ui)();
@@ -6328,25 +6360,22 @@ impl AppController {
     pub fn cancel_pending_tx(&self, seq: Option<u16>, kind: Option<String>) {
         {
             let mut st = self.state.lock().unwrap();
+            let mut canceled_active = false;
             if let Some(a) = &mut st.pota_qso.active {
                 let seq_matches = seq.is_none() || a.tx_seq == seq;
                 let kind_matches = kind
                     .as_deref()
                     .is_none_or(|k| k.trim().to_ascii_uppercase().starts_with("DGRAM"));
-                if seq_matches
-                    && kind_matches
-                    && matches!(
-                        a.phase,
-                        crate::pota_qso::FastQsoAckPhase::Submitting
-                            | crate::pota_qso::FastQsoAckPhase::Queued { .. }
-                            | crate::pota_qso::FastQsoAckPhase::Transmitting { .. }
-                            | crate::pota_qso::FastQsoAckPhase::WaitingAck { .. }
-                    )
-                {
+                if seq_matches && kind_matches && a.phase.is_in_flight() {
                     a.phase = crate::pota_qso::FastQsoAckPhase::Failed {
                         reason: "canceled".into(),
                     };
+                    canceled_active = true;
                 }
+            }
+            if canceled_active {
+                st.pota_qso.clear_hunter_standby();
+                st.pota_qso.activator_cooldown_until = None;
             }
         }
         (self.wake_ui)();
@@ -10062,7 +10091,7 @@ impl AppController {
         }
         if let Some(peer) = in_flight_peer {
             self.state.lock().unwrap().set_last_notice(format!(
-                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or click Clear to override."
+                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
             ));
             (self.wake_ui)();
             return;
@@ -10137,6 +10166,14 @@ impl AppController {
                 .unwrap_or(false)
             {
                 st.set_last_notice("Already connected to a peer — disconnect before starting Auto-CQ.");
+                (self.wake_ui)();
+                return;
+            }
+            if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                st.set_last_notice(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX first."
+                ));
+                drop(st);
                 (self.wake_ui)();
                 return;
             }
