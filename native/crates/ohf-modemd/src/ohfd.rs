@@ -800,6 +800,14 @@ pub fn ohfd_scan_cooldown_sec(base_interval_sec: f64, last_scan_ms: Option<f32>)
     base_interval_sec.max(adaptive).min(60.0)
 }
 
+struct DeferredOhfdScan {
+    buf: Vec<Complex64>,
+    total_samples: u64,
+    dial_hz: Option<f64>,
+    window_end: SystemTime,
+    center_hz: f64,
+}
+
 /// Suppresses repeat reports of one frame across overlapping rescans of the RX ring.
 ///
 /// Matches on `(callsign, seq, tier)` plus a carrier within [`DEDUP_FREQ_TOL_HZ`], pinned by
@@ -940,6 +948,9 @@ impl OhfdService {
                 let mut ring: VecDeque<Complex64> = VecDeque::with_capacity(RING_CAP_SAMPLES);
                 let mut total_ring_samples: u64 = 0;
                 let mut last_scanned_ring_samples: u64 = 0;
+                // Bounded 1-slot pre-gap snapshot saved when a long/evicting RX gap occurs while
+                // scans are paused (`pause_scans_fn == true`), drained as soon as scans unpause.
+                let mut deferred_pre_gap: Option<DeferredOhfdScan> = None;
                 let mut audio_accum: Vec<f64> = Vec::with_capacity(48_000 * 2);
                 let mut decim = OhfdStreamingDecimator::new(center_clamped);
                 let mut last_scan = Instant::now();
@@ -973,15 +984,14 @@ impl OhfdService {
                     matches!((prev, now_d), (Some(a), Some(b)) if (b - a).abs() >= QSY_FLUSH_THRESHOLD_HZ)
                 };
 
-                let scan_and_emit = |ring_buf: &VecDeque<Complex64>,
-                                         total_samples: u64,
-                                         dial_hz: Option<f64>,
-                                         window_end: SystemTime,
-                                         cur_center: f64,
-                                         save_captures: bool,
-                                         last_scan_ref: &mut Instant,
-                                         dedup_ref: &mut OhfdDedup| {
-                    let buf: Vec<Complex64> = ring_buf.iter().copied().collect();
+                let scan_buf_and_emit = |buf: Vec<Complex64>,
+                                             total_samples: u64,
+                                             dial_hz: Option<f64>,
+                                             window_end: SystemTime,
+                                             cur_center: f64,
+                                             save_captures: bool,
+                                             last_scan_ref: &mut Instant,
+                                             dedup_ref: &mut OhfdDedup| {
                     let window_sec = buf.len() as f64 / OHFD_BASEBAND_FS_HZ;
                     let window_start_sample = total_samples.saturating_sub(buf.len() as u64);
                     {
@@ -1166,22 +1176,35 @@ impl OhfdService {
                                         let bb = decim.push_chunk(&tail);
                                         push_ring(&mut ring, &mut total_ring_samples, &bb);
                                     }
-                                    if ring.len() >= min_samples
-                                        && !pause_fn.as_ref().is_some_and(|f| f())
-                                    {
-                                        scan_and_emit(
-                                            &ring,
-                                            total_ring_samples,
-                                            last_dial_hz,
-                                            last_sample_time,
-                                            cur_center,
-                                            save_captures,
-                                            &mut last_scan,
-                                            &mut dedup,
-                                        );
+                                    if !pause_fn.as_ref().is_some_and(|f| f()) {
+                                        if let Some(d) = deferred_pre_gap.take() {
+                                            scan_buf_and_emit(
+                                                d.buf,
+                                                d.total_samples,
+                                                d.dial_hz,
+                                                d.window_end,
+                                                d.center_hz,
+                                                save_captures,
+                                                &mut last_scan,
+                                                &mut dedup,
+                                            );
+                                        }
+                                        if ring.len() >= min_samples {
+                                            scan_buf_and_emit(
+                                                ring.iter().copied().collect(),
+                                                total_ring_samples,
+                                                last_dial_hz,
+                                                last_sample_time,
+                                                cur_center,
+                                                save_captures,
+                                                &mut last_scan,
+                                                &mut dedup,
+                                            );
+                                        }
                                     }
                                     audio_accum.clear();
                                     ring.clear();
+                                    deferred_pre_gap = None;
                                     total_ring_samples = total_ring_samples
                                         .saturating_add(RING_CAP_SAMPLES as u64);
                                     last_scanned_ring_samples = total_ring_samples;
@@ -1193,18 +1216,38 @@ impl OhfdService {
                                     none_dial_streak_samples = 0;
                                     post_qsy_discard_left = POST_QSY_DISCARD_SAMPLES_48K;
                                     last_scan = Instant::now();
-                                } else if last_dial_hz.is_none() && live_dial.is_some() {
-                                    last_dial_hz = live_dial;
+                                } else {
+                                    if last_dial_hz.is_none() && live_dial.is_some() {
+                                        last_dial_hz = live_dial;
+                                    }
+                                    if deferred_pre_gap.is_some()
+                                        && !pause_fn.as_ref().is_some_and(|f| f())
+                                    {
+                                        if let Some(d) = deferred_pre_gap.take() {
+                                            scan_buf_and_emit(
+                                                d.buf,
+                                                d.total_samples,
+                                                d.dial_hz,
+                                                d.window_end,
+                                                d.center_hz,
+                                                save_captures,
+                                                &mut last_scan,
+                                                &mut dedup,
+                                            );
+                                        }
+                                    }
                                 }
                             } else if !ring.is_empty()
                                 || !audio_accum.is_empty()
                                 || last_rx_mono.is_some()
+                                || deferred_pre_gap.is_some()
                             {
                                 // When OHFD is disabled, `push_audio` stops sending blocks so the
                                 // `!en` branch below may never run. Reset ring & gap state here so
                                 // re-enabling OHFD later never prescans stale pre-disable audio.
                                 audio_accum.clear();
                                 ring.clear();
+                                deferred_pre_gap = None;
                                 total_ring_samples =
                                     total_ring_samples.saturating_add(RING_CAP_SAMPLES as u64);
                                 last_scanned_ring_samples = total_ring_samples;
@@ -1222,6 +1265,7 @@ impl OhfdService {
                     if !en {
                         audio_accum.clear();
                         ring.clear();
+                        deferred_pre_gap = None;
                         total_ring_samples =
                             total_ring_samples.saturating_add(RING_CAP_SAMPLES as u64);
                         last_scanned_ring_samples = total_ring_samples;
@@ -1236,6 +1280,7 @@ impl OhfdService {
                     if (cur_center - last_center).abs() > 0.5 {
                         audio_accum.clear();
                         ring.clear();
+                        deferred_pre_gap = None;
                         total_ring_samples =
                             total_ring_samples.saturating_add(RING_CAP_SAMPLES as u64);
                         last_scanned_ring_samples = total_ring_samples;
@@ -1275,20 +1320,35 @@ impl OhfdService {
                             let bb = decim.push_chunk(&tail);
                             push_ring(&mut ring, &mut total_ring_samples, &bb);
                         }
-                        if ring.len() >= min_samples && !pause_fn.as_ref().is_some_and(|f| f()) {
-                            scan_and_emit(
-                                &ring,
-                                total_ring_samples,
-                                last_dial_hz,
-                                last_sample_time,
-                                cur_center,
-                                save_captures,
-                                &mut last_scan,
-                                &mut dedup,
-                            );
+                        if !pause_fn.as_ref().is_some_and(|f| f()) {
+                            if let Some(d) = deferred_pre_gap.take() {
+                                scan_buf_and_emit(
+                                    d.buf,
+                                    d.total_samples,
+                                    d.dial_hz,
+                                    d.window_end,
+                                    d.center_hz,
+                                    save_captures,
+                                    &mut last_scan,
+                                    &mut dedup,
+                                );
+                            }
+                            if ring.len() >= min_samples {
+                                scan_buf_and_emit(
+                                    ring.iter().copied().collect(),
+                                    total_ring_samples,
+                                    last_dial_hz,
+                                    last_sample_time,
+                                    cur_center,
+                                    save_captures,
+                                    &mut last_scan,
+                                    &mut dedup,
+                                );
+                            }
                         }
                         audio_accum.clear();
                         ring.clear();
+                        deferred_pre_gap = None;
                         total_ring_samples =
                             total_ring_samples.saturating_add(RING_CAP_SAMPLES as u64);
                         last_scanned_ring_samples = total_ring_samples;
@@ -1353,18 +1413,45 @@ impl OhfdService {
                                 if should_prescan
                                     && ring.len() >= min_samples
                                     && total_ring_samples > last_scanned_ring_samples
-                                    && !pause_fn.as_ref().is_some_and(|f| f())
                                 {
-                                    scan_and_emit(
-                                        &ring,
-                                        total_ring_samples,
-                                        pre_gap_dial.or(effective_dial),
-                                        last_sample_time,
-                                        cur_center,
-                                        save_captures,
-                                        &mut last_scan,
-                                        &mut dedup,
-                                    );
+                                    let snap: Vec<Complex64> = ring.iter().copied().collect();
+                                    let snap_dial = pre_gap_dial.or(effective_dial);
+                                    if pause_fn.as_ref().is_some_and(|f| f()) {
+                                        // Scans are temporarily paused (e.g. active L2 QSO or
+                                        // recent RX shed): retain this bounded 1-slot pre-gap
+                                        // snapshot so gap zeros can advance the live ring without
+                                        // losing unscanned pre-gap bursts once scans unpause.
+                                        deferred_pre_gap = Some(DeferredOhfdScan {
+                                            buf: snap,
+                                            total_samples: total_ring_samples,
+                                            dial_hz: snap_dial,
+                                            window_end: last_sample_time,
+                                            center_hz: cur_center,
+                                        });
+                                    } else {
+                                        if let Some(d) = deferred_pre_gap.take() {
+                                            scan_buf_and_emit(
+                                                d.buf,
+                                                d.total_samples,
+                                                d.dial_hz,
+                                                d.window_end,
+                                                d.center_hz,
+                                                save_captures,
+                                                &mut last_scan,
+                                                &mut dedup,
+                                            );
+                                        }
+                                        scan_buf_and_emit(
+                                            snap,
+                                            total_ring_samples,
+                                            snap_dial,
+                                            last_sample_time,
+                                            cur_center,
+                                            save_captures,
+                                            &mut last_scan,
+                                            &mut dedup,
+                                        );
+                                    }
                                     last_scanned_ring_samples = total_ring_samples;
                                 }
                                 if missing_800 >= RING_CAP_SAMPLES {
@@ -1427,17 +1514,33 @@ impl OhfdService {
                         });
                     }
 
+                    let paused_now = pause_fn.as_ref().is_some_and(|f| f());
+                    if !paused_now && deferred_pre_gap.is_some() {
+                        if let Some(d) = deferred_pre_gap.take() {
+                            scan_buf_and_emit(
+                                d.buf,
+                                d.total_samples,
+                                d.dial_hz,
+                                d.window_end,
+                                d.center_hz,
+                                save_captures,
+                                &mut last_scan,
+                                &mut dedup,
+                            );
+                        }
+                    }
+
                     let cooldown = ohfd_scan_cooldown_sec(scan_interval, last_scan_ms);
                     if ring.len() < min_samples
                         || total_ring_samples <= last_scanned_ring_samples
                         || last_scan.elapsed().as_secs_f64() < cooldown
-                        || pause_fn.as_ref().is_some_and(|f| f())
+                        || paused_now
                     {
                         continue;
                     }
 
-                    scan_and_emit(
-                        &ring,
+                    scan_buf_and_emit(
+                        ring.iter().copied().collect(),
                         total_ring_samples,
                         effective_dial,
                         last_sample_time,
@@ -2753,6 +2856,158 @@ mod tests {
         assert_eq!(
             rx_count, 0,
             "disabling OHFD must clear the stale ring instead of prescanning old audio on re-enable"
+        );
+    }
+
+    /// Grok PR #186 review regression: when `pause_scans_fn` is true during a long (110.6 s) TX
+    /// gap (e.g. L2 QSO or recent RX shed), the pre-gap ring must be preserved in a bounded
+    /// deferred slot rather than evicted by gap zeros, stay silent while paused, and decode once
+    /// with its true pre-gap `frame_start_utc` as soon as scans unpause.
+    #[test]
+    fn paused_tx_gap_defers_prescan_and_rescues_burst_once_unpaused() {
+        let frame = OhfdFrame {
+            callsign: "AD0RS".into(),
+            ssid: 0,
+            grid: Some("DM79lr".into()),
+            power_dbm: Some(3),
+            seq: 1,
+            payload: OhfdPayload::Beacon {
+                caps: 0,
+                tag: String::new(),
+            },
+        };
+        let syms = encode_ohfd_symbols(&frame, OhfdTier::Ohfd30).expect("encode");
+        let tx_audio = modulate_ohfd_audio(&syms, OhfdTier::Ohfd30, 2571.875, Some(48_000.0));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ohfd_paused_tx_gap_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let events: Arc<Mutex<Vec<ServerEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_sink = Arc::clone(&events);
+        let paused = Arc::new(AtomicBool::new(true));
+        let paused_cb = Arc::clone(&paused);
+        let svc = OhfdService::start(
+            true,
+            2600.0,
+            false,
+            &tmp,
+            "NT7S".into(),
+            "CN85kb".into(),
+            Arc::new(|| Some(14_085_000.0)),
+            Arc::new(move |ev| {
+                ev_sink.lock().unwrap().push(ev);
+            }),
+            None,
+        )
+        .expect("start OhfdService");
+        svc.set_pause_scans_fn(Some(Arc::new(move || paused_cb.load(Ordering::SeqCst))));
+        svc.shared.lock().unwrap().scan_interval_sec = 0.0;
+
+        let base_sys = UNIX_EPOCH + Duration::from_secs(1_798_747_400);
+        let base_mono = Instant::now();
+        let mut buf = vec![0.0_f64; 48_000 * 2];
+        buf.extend_from_slice(&tx_audio);
+        buf.extend(std::iter::repeat_n(0.0_f64, 48_000 * 2));
+        let mut end_samples: usize = 0;
+        for chunk in buf.chunks(48_000) {
+            end_samples += chunk.len();
+            let dt = Duration::from_secs_f64((end_samples as f64) / 48_000.0);
+            svc.push_audio_stamped(chunk, false, base_sys + dt, base_mono + dt);
+        }
+
+        // Wait for pre-TX audio to be ingested while paused.
+        let pre_secs = end_samples / 48_000;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let wf_rows = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ServerEvent::OhfdWaterfallRow { .. }))
+                .count();
+            if wf_rows >= pre_secs {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        // Simulate 110.6 s gap + 5 s of post-gap audio while STILL paused.
+        let post_start_sec = ((end_samples as f64) / 48_000.0) + 110.6;
+        let silence_1s = vec![0.0_f64; 48_000];
+        for i in 1..=5u64 {
+            let dt = Duration::from_secs_f64(post_start_sec + (i as f64));
+            svc.push_audio_stamped(&silence_1s, false, base_sys + dt, base_mono + dt);
+        }
+        let deadline2 = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline2 {
+            let wf_rows = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ServerEvent::OhfdWaterfallRow { .. }))
+                .count();
+            if wf_rows >= pre_secs + 5 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        // Must have decoded nothing while scans are paused.
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(e, ServerEvent::OhfdRx { .. }))
+                .count(),
+            0,
+            "no OHFD scans may run while pause_scans_fn is true"
+        );
+
+        // Now unpause scans (even with no further audio arriving: worker timeout drains it!).
+        paused.store(false, Ordering::SeqCst);
+        let deadline3 = Instant::now() + Duration::from_secs(15);
+        let mut rx_evts = Vec::new();
+        while Instant::now() < deadline3 {
+            rx_evts = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| match e {
+                    ServerEvent::OhfdRx {
+                        full_callsign,
+                        frame_start_utc,
+                        ..
+                    } => Some((full_callsign.clone(), frame_start_utc.clone())),
+                    _ => None,
+                })
+                .collect();
+            if !rx_evts.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        thread::sleep(Duration::from_millis(200));
+        svc.close();
+        let _ = fs::remove_dir_all(&tmp);
+
+        assert_eq!(
+            rx_evts.len(),
+            1,
+            "unpausing after a paused 110.6 s gap must rescue AD0RS exactly once, got {rx_evts:?}"
+        );
+        assert_eq!(rx_evts[0].0, "AD0RS");
+        assert!(
+            rx_evts[0]
+                .1
+                .as_deref()
+                .is_some_and(|ts| ts.starts_with("2026-12-31T20:03:2")),
+            "expected pre-TX frame_start_utc ~20:03:22Z, got {:?}",
+            rx_evts[0].1
         );
     }
 }
