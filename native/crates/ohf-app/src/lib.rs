@@ -36,13 +36,15 @@ pub use advisor::{
 };
 pub use parity::{verify_frontend_parity, FeatureSupport, FrontendParity, UiFeature};
 pub use pota_qso::{
-    base_callsign, build_pota_ohfd_self_spot_payload, compute_activation_stats, decode_qso_payload,
-    extract_activity_ref, format_field_cq_text, infer_sig_from_ref, is_dupe_qso,
-    narrow_slot_index, recommended_retry_timeout_sec, same_base_callsign, same_station_callsign,
-    select_narrow_qso_gear,
-    ActivationStats, ActiveFastQso, DecodedQsoPayload, FastQsoAckPhase, FieldQsoMode, FieldQsoRole,
-    NarrowQsoGear, PileupEntry, PotaQsoConfig, PotaQsoState, QsoMessage, DEFAULT_FAST_QSO_RETRIES,
-    MAX_FAST_QSO_RETRIES, MAX_PILEUP_QUEUE,
+    base_callsign, build_pota_ohfd_self_spot_payload, compute_activation_stats,
+    compute_fast_qso_guidance, decode_qso_payload, extract_activity_ref, format_field_cq_text,
+    infer_sig_from_ref, is_dupe_qso, is_dupe_qso_with_peer_ref, narrow_slot_index,
+    recommended_retry_timeout_sec, same_base_callsign, same_station_callsign,
+    select_narrow_qso_gear, ActivationStats, ActiveFastQso, DecodedQsoPayload, FastQsoAckPhase,
+    FastQsoGuidance, FastQsoNextAction, FieldQsoMode, FieldQsoRole, NarrowQsoGear, PileupEntry,
+    PotaQsoConfig, PotaQsoState, QsoMessage, QsoProgressStep, QsoStepState,
+    ACTIVATOR_CLASSIC_COOLDOWN_SECS, DEFAULT_FAST_QSO_RETRIES, HUNTER_CLASSIC_COOLDOWN_SECS,
+    HUNTER_QACK_STANDBY_SECS, MAX_FAST_QSO_RETRIES, MAX_PILEUP_QUEUE,
 };
 pub use profiles_sync::{
     default_profiles_dir, parse_and_verify_manifest, sha256_hex, sync_verified_profiles_online,
@@ -55,8 +57,9 @@ pub use coaching::{
     NarrowFilterAlert, PassbandEdgeStats, SessionEfficiencySummary, TxDriveAlert,
 };
 pub use config::{
-    normalize_profile_opt, sanitize_profile, ClientConfig, ColormapKind, DaemonMode,
-    OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS, DEFAULT_RAPID_QSO_CQ,
+    normalize_profile_opt, restart_required_settings_diff, sanitize_profile, ClientConfig,
+    ColormapKind, DaemonMode, OhfdTxPowerMode, PttKind, DEFAULT_MAX_FAILED_WAVS,
+    DEFAULT_RAPID_QSO_CQ,
 };
 pub use diagnostics::{
     build_github_issue_url, build_mailto_url, capture_diagnostics_snapshot,
@@ -4483,6 +4486,265 @@ winlink_enabled = true
             assert_eq!(st.pota_qso.pileup[0].call, "NT7S-1");
             assert_eq!(st.pota_qso.pileup[0].sig_info, "US-1234");
         }
+
+        let _ = std::fs::remove_file(&adif_path);
+    }
+
+    #[test]
+    fn issue_181_review_regressions_cq_reset_undo_role_switch_and_classic_hunter() {
+        let adif_path = std::env::temp_dir().join(format!(
+            "ohf_issue_181_review_{}.adi",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&adif_path);
+
+        let ctrl = AppController::new(ClientConfig::default(), std::sync::Arc::new(|| {}));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.callsign = "NT7S".into();
+            st.config.grid = "CN85".into();
+            st.config.adif_log_path = adif_path.to_string_lossy().into_owned();
+            st.config.pota_qso = PotaQsoConfig {
+                mode: FieldQsoMode::Pota,
+                role: FieldQsoRole::Activator,
+                my_ref: "US-1234".into(),
+                quick_ack_enabled: true,
+                auto_log_on_ack: true,
+                ..Default::default()
+            };
+        }
+
+        // 1. send_fast_qso_cq clears previous completed active state so Step 1 resets cleanly.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.last_completed_call = "W1AW".into();
+            st.pota_qso.last_completed_auto_logged = true;
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 1,
+                peer_call: "W1AW".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(10),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::Acked {
+                    seq: 10,
+                    snr_db: Some(12.0),
+                    evm_db: None,
+                    rec_gear: None,
+                },
+                rst_sent: "+12".into(),
+                rst_rcvd: "+10".into(),
+                their_grid: "FN31".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-5678".into(),
+                tu_prev_call: None,
+                auto_logged: true,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+        ctrl.send_fast_qso_cq(Some(1150.0));
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(st.pota_qso.active.is_none());
+            assert!(st.pota_qso.last_completed_call.is_empty());
+            assert!(!st.pota_qso.last_completed_auto_logged);
+        }
+
+        // 2. Undo clears stale completed pill & active.auto_logged.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            let entry = QsoLogEntry {
+                call: "K7UNDO".into(),
+                utc: chrono::Utc::now(),
+                freq_hz: Some(7_046_250.0),
+                submode: "OHF500".into(),
+                my_sig: "POTA".into(),
+                my_sig_info: "US-1234".into(),
+                ..Default::default()
+            };
+            st.qso_log.push(entry.clone());
+            st.pending_auto_logs.push(entry.clone());
+            st.pota_qso.last_auto_logged = Some(entry);
+            st.pota_qso.last_completed_call = "K7UNDO".into();
+            st.pota_qso.last_completed_auto_logged = true;
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 2,
+                peer_call: "K7UNDO".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(11),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::Acked {
+                    seq: 11,
+                    snr_db: Some(14.0),
+                    evm_db: None,
+                    rec_gear: None,
+                },
+                rst_sent: "+14".into(),
+                rst_rcvd: "+12".into(),
+                their_grid: "CN85".into(),
+                their_sig: String::new(),
+                their_sig_info: String::new(),
+                tu_prev_call: None,
+                auto_logged: true,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+        assert!(ctrl.undo_last_auto_qso());
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(st.pota_qso.last_completed_call.is_empty());
+            assert!(st.pota_qso.active.is_none());
+            assert!(st.qso_log.is_empty());
+        }
+
+        // 3. apply_dgram_ack_to_active with auto_log_on_ack=false sets last_completed_auto_logged=false
+        //    and emits "Auto-Log off" notice (never "Stand by in queue").
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.auto_log_on_ack = false;
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 3,
+                peer_call: "K7NLOG".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(20),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::WaitingAck {
+                    seq: 20,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+10".into(),
+                rst_rcvd: String::new(),
+                their_grid: "CN85".into(),
+                their_sig: String::new(),
+                their_sig_info: String::new(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+            st.apply_dgram_ack_to_active("K7NLOG", 20, true, Some(10.0), None, None);
+            assert_eq!(st.pota_qso.last_completed_call, "K7NLOG");
+            assert!(!st.pota_qso.last_completed_auto_logged);
+            assert!(!st.pota_qso.last_completed_was_dupe);
+            let notice = st.last_notice.as_deref().unwrap_or("");
+            assert!(
+                notice.contains("Auto-Log off"),
+                "expected Auto-Log off notice, got: {notice}"
+            );
+        }
+
+        // 4. Classic 3-turn Hunter: TUNEXT addressed to us prompts RR73 instead of completing early,
+        //    and toggling Quick-ACK clears hunter_awaiting_rr73_for.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = FieldQsoRole::Hunter;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.config.pota_qso.auto_log_on_ack = true;
+            st.pota_qso.clear_completed();
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 4,
+                peer_call: "K7ACT".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(30),
+                submit_epoch: 1,
+                ack_requested: false,
+                max_retries: 0,
+                phase: FastQsoAckPhase::Idle,
+                rst_sent: "+08".into(),
+                rst_rcvd: String::new(),
+                their_grid: "CN85".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-9999".into(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+            let tunext = QsoMessage {
+                stage: "TUNEXT".into(),
+                exchange: "CN85".into(),
+                tu_call: "W7PREV".into(),
+                reference: "US-9999".into(),
+                snr_db: Some(11),
+                ..Default::default()
+            }
+            .pack_cbor();
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&tunext);
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "K7ACT".into(),
+                dst: "NT7S".into(),
+                addressed_to_us: true,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 31,
+                gear: "N2".into(),
+                snr_db: Some(15.0),
+                evm_db: Some(-14.0),
+                cfo_hz: None,
+                carrier_hz: Some(1150.0),
+                rf_freq_hz: Some(7_046_250.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: b64,
+            });
+            assert_eq!(st.pota_qso.hunter_awaiting_rr73_for, "K7ACT");
+            assert!(
+                st.pota_qso.last_completed_call.is_empty(),
+                "Classic 3-turn Hunter must await RR73 on TUNEXT addressed to us"
+            );
+            assert!(st.qso_log.is_empty());
+        }
+        let mut flipped = ctrl.state.lock().unwrap().config.pota_qso.clone();
+        flipped.quick_ack_enabled = true;
+        ctrl.set_pota_qso_config(flipped);
+        assert!(ctrl
+            .state
+            .lock()
+            .unwrap()
+            .pota_qso
+            .hunter_awaiting_rr73_for
+            .is_empty());
+
+        // 5. Offline Classic 3-turn send_fast_qso_turn must NOT arm cooldown or prematurely auto-log.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = FieldQsoRole::Hunter;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.config.pota_qso.auto_log_on_ack = true;
+        }
+        ctrl.send_fast_qso_turn("K7OFF", "TU", "RR73", None, Some(1150.0), "", "", "", "", "");
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(
+                st.qso_log.is_empty(),
+                "offline RR73 must not auto-log before DGRAM_TX succeeds"
+            );
+            assert!(st.pota_qso.hunter_standby_peer.is_empty());
+        }
+
+        // 6. Switching Activator -> Hunter stops active Auto-CQ.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = FieldQsoRole::Activator;
+            st.auto_cq.active = true;
+        }
+        let mut to_hunter = ctrl.state.lock().unwrap().config.pota_qso.clone();
+        to_hunter.role = FieldQsoRole::Hunter;
+        ctrl.set_pota_qso_config(to_hunter);
+        assert!(!ctrl.state.lock().unwrap().auto_cq.active);
 
         let _ = std::fs::remove_file(&adif_path);
     }

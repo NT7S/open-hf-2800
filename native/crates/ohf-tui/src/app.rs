@@ -1246,6 +1246,28 @@ impl TuiApp {
                 self.show_outcome(outcome, seq_before);
                 true
             }
+            KeyCode::Char('x') => {
+                let target = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    heard_list
+                        .get(self.heard_selected)
+                        .and_then(|(c, _, _, _)| {
+                            st.pota_qso
+                                .pileup
+                                .iter()
+                                .find(|p| ohf_app::same_station_callsign(&p.call, c))
+                                .map(|p| p.call.clone())
+                        })
+                        .or_else(|| st.pota_qso.pileup.front().map(|p| p.call.clone()))
+                };
+                if let Some(call) = target {
+                    let (outcome, seq_before) = self.run_command(&format!("/dismiss {call}"));
+                    self.show_outcome(outcome, seq_before);
+                } else {
+                    self.set_notice("Pileup queue is already empty.", false);
+                }
+                true
+            }
             KeyCode::Char('g') => {
                 let mut cfg = self.ctrl.state.lock().unwrap().config.pota_qso.clone();
                 cfg.narrow_gear = cfg.narrow_gear.next();

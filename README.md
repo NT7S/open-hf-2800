@@ -80,6 +80,7 @@ ohf-modemd --callsign NT7S --audio-in "USB Audio" --audio-out "USB Audio" --ptt 
 ### Guides, Calling Frequencies & Beta Feedback
 
 - **Full GUI & TUI walkthrough (setup, Bandplan Profiles, waterfall/constellation, Chat & Files, Coordinated CAT QSY, Auto-CQ, QSL Studio, 4-Slot Rapid QSO, `#TALKGROUP` Roundtable & FLAMP Bulletins, Winlink/Pat & KISS bridges & QSO playbooks):** **[docs/16-gui-operator-guide.md](docs/16-gui-operator-guide.md)**
+- **Rapid POTA / SOTA / Contest QSO Guide (2-Turn Quick-ACK flowcharts, Hunter 60 s queue standby, Activator Auto-CQ, `TU + Next`, dupes & `OHFD30` Self-Spotting):** **[docs/25-pota-sota-rapid-qso-guide.md](docs/25-pota-sota-rapid-qso-guide.md)**
 - **Windows installer, audio/Zero-ALC & bundled Hamlib guide:** **[WINDOWS.md](WINDOWS.md)**
 - **Transceiver checklist, CLI `ohf-modemd` flags & Pat P2P reference:** **[docs/08-operator-setup-guide.md](docs/08-operator-setup-guide.md)**
 - **Custom ASCII QSL templates & AI agent design guide:** **[docs/17-qsl-templates-and-agent-guide.md](docs/17-qsl-templates-and-agent-guide.md)**
@@ -184,6 +185,7 @@ open-hf-2800/
 │   ├── 19-gap-to-capacity-white-paper.md # Mathematical derivation, prior art & ACM/HARQ optimization case studies
 │   ├── 20-c-abi-embedding.md            # C99/C++11 embedding guide for `libohf` + `ohf.h` (`ohf-ffi` SDK)
 │   ├── 21-ohfd-deep-snr-and-igate-guide.md # OHFD30/60/120 waveform, 8 telemetry schemas, `ohf-igate` & Si5351 beacons
+│   ├── 25-pota-sota-rapid-qso-guide.md  # Rapid POTA/SOTA/Contest 2-turn Quick-ACK flowcharts, Auto-CQ & pileup guide
 │   ├── benchmark-scenarios.md           # `ohf-scorecard` benchmark catalog & live telemetry coaching reference
 │   ├── images/                          # Annotated v0.6.1 `ohf-gui` & `ohf-tui` operator screenshots
 │   └── scripts/                         # Reproducible screenshot annotation script

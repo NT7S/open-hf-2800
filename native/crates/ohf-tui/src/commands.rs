@@ -296,7 +296,7 @@ pub fn execute_input_line(
                     if let Some(err) = missing_callsign_error(ctrl) {
                         return err;
                     }
-                    let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear) = {
+                    let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear, field_mode, field_role) = {
                         let st = ctrl.state.lock().unwrap();
                         (
                             st.config.callsign.trim().to_ascii_uppercase(),
@@ -310,6 +310,8 @@ pub fn execute_input_line(
                                 active_slot_hz,
                                 &st.config.initial_gear,
                             ),
+                            st.config.pota_qso.mode,
+                            st.config.pota_qso.effective_role(),
                         )
                     };
                     let start_idx = if matches!(sub.as_deref(), Some("start" | "on")) {
@@ -327,6 +329,24 @@ pub fn execute_input_line(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(def_to)
                         .clamp(1, 60);
+                    if rest.len() <= start_idx + 2 && field_mode != ohf_app::FieldQsoMode::Casual {
+                        if field_role == ohf_app::FieldQsoRole::Hunter {
+                            return CommandOutcome::Error(
+                                "Switch Role to Activator (/role activator) before starting Field Auto-CQ.".into(),
+                            );
+                        }
+                        ctrl.start_fast_qso_auto_cq(
+                            active_slot_hz,
+                            interval,
+                            timeout_min,
+                            stop_reply,
+                        );
+                        return CommandOutcome::Notice(format!(
+                            "Field Auto-CQ ({}) started (every {interval}s, timeout {timeout_min}m, slot {:.0} Hz).",
+                            field_mode.label(),
+                            active_slot_hz
+                        ));
+                    }
                     let custom_msg = if rest.len() > start_idx + 2 {
                         rest[start_idx + 2..].join(" ")
                     } else {
@@ -2194,19 +2214,66 @@ pub fn execute_input_line(
             } else {
                 String::new()
             };
-            let qack = ctrl
-                .state
-                .lock()
-                .unwrap()
-                .config
-                .pota_qso
-                .effective_quick_ack();
+            let (qack, hunter_cd, act_cd, tx_in_flight) = {
+                let st = ctrl.state.lock().unwrap();
+                let now = std::time::Instant::now();
+                let eff_role = st.config.pota_qso.effective_role();
+                let qack_on = st.config.pota_qso.effective_quick_ack();
+                let h_cd = if eff_role == ohf_app::FieldQsoRole::Hunter {
+                    st.pota_qso.hunter_cooldown_remaining_sec(&call, now)
+                } else {
+                    0
+                };
+                let a_cd = if eff_role == ohf_app::FieldQsoRole::Activator && !qack_on {
+                    st.pota_qso.activator_cooldown_remaining_sec(now)
+                } else {
+                    0
+                };
+                let in_flight = st.pota_qso.active.as_ref().is_some_and(|a| {
+                    ohf_app::same_station_callsign(&a.peer_call, &call)
+                        && matches!(
+                            a.phase,
+                            ohf_app::FastQsoAckPhase::Submitting
+                                | ohf_app::FastQsoAckPhase::Queued { .. }
+                                | ohf_app::FastQsoAckPhase::Transmitting { .. }
+                                | ohf_app::FastQsoAckPhase::WaitingAck { .. }
+                        )
+                });
+                (qack_on, h_cd, a_cd, in_flight)
+            };
+            if tx_in_flight {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {call} is already in progress."
+                ));
+            }
+            if hunter_cd > 0 {
+                return CommandOutcome::Error(format!(
+                    "In {call}'s pileup queue — stand by ({hunter_cd}s remaining, or /qack clear to override)."
+                ));
+            }
+            if act_cd > 0 {
+                return CommandOutcome::Error(format!(
+                    "Waiting for {call}'s RR73 — retry unlocks in {act_cd}s (or /qack clear to override)."
+                ));
+            }
             ctrl.send_fast_qso_turn(&call, "EXCH", &exch, None, None, "", "", "", "", "");
             if qack {
                 CommandOutcome::Notice(format!("Sent Quick-ACK EXCH to {call}."))
             } else {
                 CommandOutcome::Notice(format!("Sent EXCH to {call}."))
             }
+        }
+
+        "/dismiss" => {
+            let Some(call_raw) = rest.first() else {
+                return CommandOutcome::Error("Usage: /dismiss <CALL>".into());
+            };
+            let call = call_raw.trim().to_ascii_uppercase();
+            if call.is_empty() {
+                return CommandOutcome::Error("Usage: /dismiss <CALL>".into());
+            }
+            ctrl.dismiss_pota_pileup_call(&call);
+            CommandOutcome::Notice(format!("Dismissed {call} from pileup queue."))
         }
 
         "/rr73" => {
@@ -3102,6 +3169,10 @@ mod tests {
             "/qack clear must clear pota_qso.active"
         );
         assert!(matches!(
+            execute_input_line("/dismiss w1aw", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("Dismissed W1AW")
+        ));
+        assert!(matches!(
             execute_input_line("/autolog off", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("disabled")
         ));
@@ -3185,6 +3256,69 @@ mod tests {
         assert!(matches!(
             execute_input_line("/work W1AW", &ctrl, 1500.0),
             CommandOutcome::Notice(s) if s.contains("Sent EXCH to W1AW") && !s.contains("Quick-ACK")
+        ));
+
+        // Issue #181 review: Field /autocq refuses Hunter role; /work enforces cooldowns & in-flight guard.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.mode = ohf_app::FieldQsoMode::Pota;
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Hunter;
+            st.pota_qso.hunter_standby_peer = "K7ACT".into();
+            st.pota_qso.hunter_standby_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(40));
+        }
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("Activator")
+        ));
+        assert!(matches!(
+            execute_input_line("/work K7ACT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("pileup queue")
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Activator;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.pota_qso.clear_hunter_standby();
+            st.pota_qso.activator_cooldown_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+        }
+        assert!(matches!(
+            execute_input_line("/work K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("RR73")
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.activator_cooldown_until = None;
+            st.config.pota_qso.quick_ack_enabled = true;
+            st.pota_qso.active = Some(ohf_app::ActiveFastQso {
+                submit_id: 99,
+                peer_call: "K7HUNT".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(77),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                    seq: 77,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+10".into(),
+                rst_rcvd: String::new(),
+                their_grid: String::new(),
+                their_sig: String::new(),
+                their_sig_info: String::new(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: Utc::now(),
+            });
+        }
+        assert!(matches!(
+            execute_input_line("/work K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("already in progress")
         ));
     }
 }
