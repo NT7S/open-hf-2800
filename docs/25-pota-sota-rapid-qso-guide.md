@@ -140,10 +140,12 @@ flowchart TD
 | Switch mode / ref | `Mode:` dropdown + `My Ref:` | `/pota US-1234`, `/sota W7O/WV-001`, `/contest` |
 | Switch role | `Role:` (`Activator` / `Hunter`) | `/role activator` or `/role hunter` |
 | Call CQ / Field Auto-CQ | **`CQ`** · **`Auto-CQ`** (`30s/15m`) | `c` · `a` (or `/autocq start 30 15`) |
-| Select / Work caller | **`Work`** / **`Select`** → **`EXCH + 73 (ACK)`** / **`Call`** | `w` or `/work <CALL>` |
+| Select / Work caller | **`Work`** / **`Select`** (loads row, no TX) → **`EXCH + 73 (ACK)`** / **`Call`** (TX) | `w` or `/work <CALL>` (**transmits EXCH immediately**) |
 | Tail-end next caller | **`TU + Next (<CALL>)`** | `t` or `/tunext` |
 | Dismiss pileup row | **`×`** on pileup row | `x` (selected/top) or `/dismiss <CALL>` |
 | Optional / Classic RR73 | **`RR73`** | `r` or `/rr73 <CALL>` |
 | Clear inputs & ACK pill | **`Clear`** (non-destructive, does not cancel TX) | `/qack clear` (`Shift+C` also clears Heard & Pileup lists) |
 | Undo last Auto-Log | **`Undo <CALL>`** | `u` or `/autolog undo` |
 | `OHFD30` Self-Spot | **`Spot (OHFD30)`** (2-click) | `p` (2-press) or `/spot confirm` |
+
+> **Note (`ohf-gui` vs. `ohf-tui`):** In `ohf-gui`, clicking **`Work`** or **`Select`** only populates the Work / Grid / Ref / S / R fields and snaps the active narrow slot without transmitting, so you review before clicking **`EXCH + 73 (ACK)`** or **`Call`**. In `ohf-tui`, pressing **`w`** (or running `/work <CALL>`) transmits the `EXCH` burst immediately for keyboard-speed operation.

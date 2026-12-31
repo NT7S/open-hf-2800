@@ -4748,4 +4748,178 @@ winlink_enabled = true
 
         let _ = std::fs::remove_file(&adif_path);
     }
+
+    #[test]
+    fn grok_pr185_in_flight_chase_locks_and_auto_cq_stop_on_reply_race() {
+        let adif_path = std::env::temp_dir().join(format!(
+            "ohf_grok_pr185_{}.adi",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&adif_path);
+
+        let ctrl = std::sync::Arc::new(AppController::new(
+            ClientConfig::default(),
+            std::sync::Arc::new(|| {}),
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.callsign = "NT7S".into();
+            st.config.grid = "CN85".into();
+            st.config.adif_log_path = adif_path.to_string_lossy().into_owned();
+            st.config.pota_qso = PotaQsoConfig {
+                mode: FieldQsoMode::Pota,
+                role: FieldQsoRole::Activator,
+                my_ref: "US-1234".into(),
+                quick_ack_enabled: true,
+                auto_log_on_ack: true,
+                ..Default::default()
+            };
+            st.conn_state = ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: true,
+            };
+            st.pota_qso.upsert_pileup(PileupEntry {
+                call: "K7NEXT".into(),
+                carrier_hz: 1700.0,
+                snr_db: 12.0,
+                their_snr_db: Some(10),
+                grid: "CN87".into(),
+                sig: "POTA".into(),
+                sig_info: "US-9999".into(),
+                stage: "EXCH".into(),
+                rec_gear: "N2".into(),
+                last_heard: chrono::Utc::now(),
+                addressed_to_us: true,
+                is_dupe: false,
+                message_preview: String::new(),
+            });
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 1,
+                peer_call: "K7WAIT".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(88),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::WaitingAck {
+                    seq: 88,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+12".into(),
+                rst_rcvd: "+09".into(),
+                their_grid: "CN85".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-5678".into(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+
+        // High #1: CQ, Auto-CQ, TU+Next, and EXCH to another caller MUST NOT abandon K7WAIT.
+        ctrl.send_fast_qso_cq(Some(1150.0));
+        ctrl.start_fast_qso_auto_cq(1150.0, 30, 10, true);
+        assert!(ctrl.send_fast_qso_tu_next("K7WAIT").is_none());
+        ctrl.send_fast_qso_turn("K7NEXT", "EXCH", "", None, Some(1700.0), "", "", "", "", "");
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            assert!(!st.auto_cq.active);
+            assert_eq!(
+                st.pota_qso.active.as_ref().map(|a| a.peer_call.as_str()),
+                Some("K7WAIT"),
+                "in-flight Chase wait for K7WAIT must not be replaced by CQ/Auto-CQ/TU+Next/EXCH"
+            );
+            // Late DgramAck for K7WAIT still arrives and auto-logs K7WAIT cleanly!
+            st.apply_dgram_ack_to_active("K7WAIT", 88, true, Some(11.0), None, None);
+            assert!(st.qso_log.iter().any(|e| e.call == "K7WAIT"));
+        }
+
+        // High #2: stop-on-reply bumps auto_cq_gen so a racing worker tick cannot transmit
+        // or clear a QSO that just started.
+        let old_gen = {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = None;
+            st.pota_qso.clear_completed();
+            st.auto_cq.active = true;
+            st.auto_cq.stop_on_reply = true;
+            st.auto_cq.field_fast_qso = true;
+            st.auto_cq_gen.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let call_bytes = QsoMessage {
+            stage: "EXCH".into(),
+            exchange: "CN85".into(),
+            reference: "US-5678".into(),
+            snr_db: Some(12),
+            ..Default::default()
+        }
+        .pack_cbor();
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&call_bytes);
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.apply_event(ohf_proto::ServerEvent::DgramRx {
+                src: "K7RPLY".into(),
+                dst: "NT7S".into(),
+                addressed_to_us: true,
+                stream_id: ohf_proto::StreamId::Qso as u8,
+                seq: 99,
+                gear: "N2".into(),
+                snr_db: Some(14.0),
+                evm_db: Some(-14.0),
+                cfo_hz: None,
+                carrier_hz: Some(1150.0),
+                rf_freq_hz: Some(7_046_250.0),
+                delay_spread_ms: None,
+                coherence: None,
+                data_b64: b64,
+            });
+            assert!(!st.auto_cq.active);
+            assert!(
+                st.auto_cq_gen.load(std::sync::atomic::Ordering::SeqCst) > old_gen,
+                "stop-on-reply must bump auto_cq_gen"
+            );
+            // Simulate operator immediately starting a QSO with K7RPLY.
+            st.pota_qso.active = Some(ActiveFastQso {
+                submit_id: 2,
+                peer_call: "K7RPLY".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(100),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: FastQsoAckPhase::Submitting,
+                rst_sent: "+14".into(),
+                rst_rcvd: "+12".into(),
+                their_grid: "CN85".into(),
+                their_sig: "POTA".into(),
+                their_sig_info: "US-5678".into(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: chrono::Utc::now(),
+            });
+        }
+        let chat_before = ctrl.state.lock().unwrap().chat.len();
+        assert!(
+            !ctrl.send_fast_qso_cq_inner(Some(1150.0), Some(old_gen)),
+            "stale Auto-CQ tick must abort after stop-on-reply"
+        );
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert_eq!(st.chat.len(), chat_before, "stale Auto-CQ must not emit CQ");
+            assert_eq!(
+                st.pota_qso.active.as_ref().map(|a| a.peer_call.as_str()),
+                Some("K7RPLY"),
+                "stale Auto-CQ must not clear newly started QSO"
+            );
+        }
+
+        let _ = std::fs::remove_file(&adif_path);
+    }
 }

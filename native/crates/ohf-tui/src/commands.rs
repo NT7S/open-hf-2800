@@ -265,6 +265,18 @@ pub fn execute_input_line(
                 )
             };
             if msg_body.is_empty() && pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
+                if let Some(peer) = ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pota_qso
+                    .in_flight_peer()
+                    .map(str::to_owned)
+                {
+                    return CommandOutcome::Error(format!(
+                        "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
+                    ));
+                }
                 ctrl.send_fast_qso_cq(Some(active_slot_hz));
                 let preview = ohf_app::format_field_cq_text(&pota_cfg, &cq_tmpl, &call, &grid);
                 return CommandOutcome::Notice(format!(
@@ -334,6 +346,18 @@ pub fn execute_input_line(
                             return CommandOutcome::Error(
                                 "Switch Role to Activator (/role activator) before starting Field Auto-CQ.".into(),
                             );
+                        }
+                        if let Some(peer) = ctrl
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pota_qso
+                            .in_flight_peer()
+                            .map(str::to_owned)
+                        {
+                            return CommandOutcome::Error(format!(
+                                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
+                            ));
                         }
                         ctrl.start_fast_qso_auto_cq(
                             active_slot_hz,
@@ -2214,7 +2238,7 @@ pub fn execute_input_line(
             } else {
                 String::new()
             };
-            let (qack, hunter_cd, act_cd, tx_in_flight) = {
+            let (qack, hunter_cd, hunter_awaiting_rr73, act_cd, in_flight_peer) = {
                 let st = ctrl.state.lock().unwrap();
                 let now = std::time::Instant::now();
                 let eff_role = st.config.pota_qso.effective_role();
@@ -2224,26 +2248,26 @@ pub fn execute_input_line(
                 } else {
                     0
                 };
+                let awaiting_rr73 = eff_role == ohf_app::FieldQsoRole::Hunter
+                    && !qack_on
+                    && !st.pota_qso.hunter_awaiting_rr73_for.is_empty()
+                    && ohf_app::same_station_callsign(&st.pota_qso.hunter_awaiting_rr73_for, &call);
                 let a_cd = if eff_role == ohf_app::FieldQsoRole::Activator && !qack_on {
                     st.pota_qso.activator_cooldown_remaining_sec(now)
                 } else {
                     0
                 };
-                let in_flight = st.pota_qso.active.as_ref().is_some_and(|a| {
-                    ohf_app::same_station_callsign(&a.peer_call, &call)
-                        && matches!(
-                            a.phase,
-                            ohf_app::FastQsoAckPhase::Submitting
-                                | ohf_app::FastQsoAckPhase::Queued { .. }
-                                | ohf_app::FastQsoAckPhase::Transmitting { .. }
-                                | ohf_app::FastQsoAckPhase::WaitingAck { .. }
-                        )
-                });
-                (qack_on, h_cd, a_cd, in_flight)
+                let in_flight = st.pota_qso.in_flight_peer().map(str::to_owned);
+                (qack_on, h_cd, awaiting_rr73, a_cd, in_flight)
             };
-            if tx_in_flight {
+            if let Some(peer) = in_flight_peer {
                 return CommandOutcome::Error(format!(
-                    "Fast-QSO TX / Chase RV3 ACK wait to {call} is already in progress."
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is already in progress — wait or run /qack clear."
+                ));
+            }
+            if hunter_awaiting_rr73 {
+                return CommandOutcome::Error(format!(
+                    "{call} already sent their report — press [r] or run /rr73 {call} to confirm and log (or /qack clear to re-call)."
                 ));
             }
             if hunter_cd > 0 {
@@ -2280,6 +2304,18 @@ pub fn execute_input_line(
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /qack clear."
+                ));
+            }
             let call = rest
                 .first()
                 .map(|s| s.to_ascii_uppercase())
@@ -2302,6 +2338,18 @@ pub fn execute_input_line(
         "/tunext" => {
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
+            }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Waiting for {peer}'s ACK — let it finish before /tunext (or run /qack clear)."
+                ));
             }
             let cur = rest
                 .first()
@@ -3261,6 +3309,7 @@ mod tests {
         // Issue #181 review: Field /autocq refuses Hunter role; /work enforces cooldowns & in-flight guard.
         {
             let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = None;
             st.config.pota_qso.mode = ohf_app::FieldQsoMode::Pota;
             st.config.pota_qso.role = ohf_app::FieldQsoRole::Hunter;
             st.pota_qso.hunter_standby_peer = "K7ACT".into();
@@ -3320,5 +3369,45 @@ mod tests {
             execute_input_line("/work K7HUNT", &ctrl, 1150.0),
             CommandOutcome::Error(s) if s.contains("already in progress")
         ));
+        // Grok PR #185 High #1: while K7HUNT is WaitingAck, /cq, /autocq, /tunext, /rr73, and
+        // /work <other> MUST all refuse rather than abandoning the in-flight Chase wait.
+        assert!(matches!(
+            execute_input_line("/cq", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/tunext", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/rr73 K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/work K7OTHER", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+
+        // Grok PR #185 Medium #1: Classic 3-turn Hunter /work refuses while awaiting RR73 and
+        // preserves hunter_awaiting_rr73_for.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = None;
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Hunter;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.pota_qso.hunter_awaiting_rr73_for = "K7ACT".into();
+        }
+        assert!(matches!(
+            execute_input_line("/work K7ACT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("/rr73")
+        ));
+        assert_eq!(
+            ctrl.state.lock().unwrap().pota_qso.hunter_awaiting_rr73_for,
+            "K7ACT"
+        );
     }
 }

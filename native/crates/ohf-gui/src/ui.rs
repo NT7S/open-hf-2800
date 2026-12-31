@@ -2539,12 +2539,21 @@ impl OhfGuiApp {
             let dimmed_text = Color32::from_rgb(138, 152, 170);
             let qack_on = pota_cfg.effective_quick_ack();
             let is_hunter = pota_cfg.effective_role() == ohf_app::FieldQsoRole::Hunter;
+            let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
+            let any_tx_in_flight = in_flight_peer.is_some();
+            let in_flight_tip = match &in_flight_peer {
+                Some(p) => format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Clear to override."
+                ),
+                None => "Fast-QSO transmission is in progress.".into(),
+            };
 
             // CQ + Field-Aware Auto-CQ (Activator / Casual); always show Stop Auto-CQ if active
             if !is_hunter {
                 let cq_preview =
                     ohf_app::format_field_cq_text(&pota_cfg, &rapid_cq_tmpl, &mycall, &mygrid);
-                let cq_is_next = guidance.next_action == ohf_app::FastQsoNextAction::CallCq;
+                let cq_is_next = guidance.next_action == ohf_app::FastQsoNextAction::CallCq
+                    && !any_tx_in_flight;
                 let cq_done = guidance.steps[0].state == ohf_app::QsoStepState::Done
                     && !cq_is_next;
                 let cq_btn = if cq_is_next {
@@ -2556,8 +2565,9 @@ impl OhfGuiApp {
                     egui::Button::new("CQ")
                 };
                 if ui
-                    .add(cq_btn)
+                    .add_enabled(!any_tx_in_flight, cq_btn)
                     .on_hover_text(format!("Transmit CQ @{active_slot:.0} Hz: {cq_preview}"))
+                    .on_disabled_hover_text(&in_flight_tip)
                     .clicked()
                 {
                     self.qso_call.clear();
@@ -2573,11 +2583,12 @@ impl OhfGuiApp {
                 if !auto_cq.active {
                     let acq_btn = egui::Button::new("Auto-CQ");
                     if ui
-                        .add(acq_btn)
+                        .add_enabled(!any_tx_in_flight, acq_btn)
                         .on_hover_text(format!(
                             "Start periodic Field CQ every {}s on @{active_slot:.0} Hz (auto-stops on reply or in {}m)",
                             self.auto_cq_interval_sec, self.auto_cq_timeout_min
                         ))
+                        .on_disabled_hover_text(&in_flight_tip)
                         .clicked()
                     {
                         self.qso_call.clear();
@@ -2652,20 +2663,20 @@ impl OhfGuiApp {
             }
 
             // Primary Exchange / Call button with dynamic Next-Step emphasis & cooldown lock
-            let tx_in_flight = active_fast_qso.as_ref().is_some_and(|a| {
-                ohf_app::same_station_callsign(&a.peer_call, &self.qso_call)
-                    && matches!(
-                        a.phase,
-                        ohf_app::FastQsoAckPhase::Submitting
-                            | ohf_app::FastQsoAckPhase::Queued { .. }
-                            | ohf_app::FastQsoAckPhase::Transmitting { .. }
-                            | ohf_app::FastQsoAckPhase::WaitingAck { .. }
-                    )
-            });
             let hunter_cooling = is_hunter && guidance.hunter_cooldown_sec > 0;
+            let hunter_awaiting_rr73 = is_hunter
+                && !qack_on
+                && !pota_qso_snap.hunter_awaiting_rr73_for.is_empty()
+                && ohf_app::same_station_callsign(
+                    &pota_qso_snap.hunter_awaiting_rr73_for,
+                    &self.qso_call,
+                );
             let act_cooling = !is_hunter && !qack_on && guidance.activator_cooldown_sec > 0;
-            let exch_enabled =
-                !self.qso_call.trim().is_empty() && !tx_in_flight && !hunter_cooling && !act_cooling;
+            let exch_enabled = !self.qso_call.trim().is_empty()
+                && !any_tx_in_flight
+                && !hunter_cooling
+                && !hunter_awaiting_rr73
+                && !act_cooling;
             let exch_is_next =
                 guidance.next_action == ohf_app::FastQsoNextAction::SendExchange && exch_enabled;
             let exch_done = if is_hunter {
@@ -2724,7 +2735,12 @@ impl OhfGuiApp {
             } else {
                 egui::Button::new(exch_base_label)
             };
-            let exch_disabled_tip = if hunter_cooling {
+            let exch_disabled_tip = if hunter_awaiting_rr73 {
+                format!(
+                    "{} already sent their report — click Next → RR73 to confirm and log (or Clear to start over).",
+                    self.qso_call.trim()
+                )
+            } else if hunter_cooling {
                 format!(
                     "Copied by {} — stand by in their pileup queue (re-call unlocks in {}s or immediately if they call CQ again).",
                     self.qso_call.trim(),
@@ -2736,8 +2752,8 @@ impl OhfGuiApp {
                     self.qso_call.trim(),
                     guidance.activator_cooldown_sec
                 )
-            } else if tx_in_flight {
-                "Transmission / automatic Chase RV3 ACK wait is already in progress.".into()
+            } else if any_tx_in_flight {
+                in_flight_tip.clone()
             } else {
                 "Select a station from the list or type a callsign in Work: first.".into()
             };
@@ -2777,8 +2793,9 @@ impl OhfGuiApp {
 
             // TU + Next (Activator pileup tail-ending)
             if !is_hunter {
+                let tunext_enabled = next_pileup_exists && !any_tx_in_flight;
                 let tunext_is_next =
-                    guidance.next_action == ohf_app::FastQsoNextAction::SendTuNext && next_pileup_exists;
+                    guidance.next_action == ohf_app::FastQsoNextAction::SendTuNext && tunext_enabled;
                 let tunext_label = match &guidance.preferred_next_call {
                     Some(nc) if next_pileup_exists => format!("TU + Next ({nc})"),
                     _ => "TU + Next".into(),
@@ -2793,14 +2810,17 @@ impl OhfGuiApp {
                 } else {
                     egui::Button::new(tunext_label)
                 };
+                let tunext_disabled_tip = if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Needs another waiting station (distinct from your current target) in the Narrow Pileup Queue to tail-end (use CQ when pileup is empty)."
+                };
                 if ui
-                    .add_enabled(next_pileup_exists, tunext_btn)
+                    .add_enabled(tunext_enabled, tunext_btn)
                     .on_hover_text(
                         "Tail-end TUNEXT: thank the current station and send exchange to the next non-dupe caller in 1 burst",
                     )
-                    .on_disabled_hover_text(
-                        "Needs another waiting station (distinct from your current target) in the Narrow Pileup Queue to tail-end (use CQ when pileup is empty).",
-                    )
+                    .on_disabled_hover_text(tunext_disabled_tip)
                     .clicked()
                 {
                     if let Some(next_call) = self.ctrl.send_fast_qso_tu_next(&tu_target_call) {
@@ -2820,8 +2840,9 @@ impl OhfGuiApp {
             }
 
             // RR73 (primary ONLY in classic 3-turn Hunter mode; visually subdued optional courtesy in Quick-ACK mode)
-            let rr73_is_next = guidance.next_action == ohf_app::FastQsoNextAction::SendRr73
-                && !self.qso_call.trim().is_empty();
+            let rr73_enabled = !self.qso_call.trim().is_empty() && !any_tx_in_flight;
+            let rr73_is_next =
+                guidance.next_action == ohf_app::FastQsoNextAction::SendRr73 && rr73_enabled;
             let rr73_lbl = if qack_on { "RR73 (opt)" } else { "RR73" };
             let rr73_btn = if rr73_is_next {
                 egui::Button::new(
@@ -2836,11 +2857,16 @@ impl OhfGuiApp {
                 egui::Button::new(rr73_lbl)
             };
             if ui
-                .add_enabled(!self.qso_call.trim().is_empty(), rr73_btn)
+                .add_enabled(rr73_enabled, rr73_btn)
                 .on_hover_text(if qack_on {
                     "Optional courtesy RR73 (not required when Quick-ACK is ON — automatic L2 SACK already confirms the QSO)"
                 } else {
                     "Send final RR73 / TU confirmation and log the QSO"
+                })
+                .on_disabled_hover_text(if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Select a station from the list or type a callsign in Work: first."
                 })
                 .clicked()
             {

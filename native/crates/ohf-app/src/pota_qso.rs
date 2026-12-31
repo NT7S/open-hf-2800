@@ -886,6 +886,18 @@ pub enum FastQsoAckPhase {
 }
 
 impl FastQsoAckPhase {
+    /// True while a Fast-QSO burst is actively submitting, queued, transmitting, or awaiting an
+    /// automatic L2 `SACK` / Chase `rv=3` retry (so starting another TX would abandon it).
+    pub const fn is_in_flight(&self) -> bool {
+        matches!(
+            self,
+            Self::Submitting
+                | Self::Queued { .. }
+                | Self::Transmitting { .. }
+                | Self::WaitingAck { .. }
+        )
+    }
+
     pub fn short_label(&self) -> String {
         match self {
             Self::Idle => "Idle".to_owned(),
@@ -977,6 +989,15 @@ pub struct PotaQsoState {
 }
 
 impl PotaQsoState {
+    /// Returns the peer callsign if a Fast-QSO burst is currently in-flight (`Submitting`,
+    /// `Queued`, `Transmitting`, or `WaitingAck`).
+    pub fn in_flight_peer(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .filter(|a| a.phase.is_in_flight())
+            .map(|a| a.peer_call.as_str())
+    }
+
     pub fn clear_completed(&mut self) {
         self.last_completed_call.clear();
         self.last_completed_was_dupe = false;
@@ -1128,7 +1149,6 @@ impl FastQsoGuidance {
     /// and key hints never clip and mouse-only wording ("Click ...") never appears in `ohf-tui`.
     pub fn tui_compact_line(&self, role: FieldQsoRole, qack: bool) -> (String, QsoStepState) {
         if let Some((pill, st)) = &self.status_pill {
-            let short_pill: String = pill.chars().take(48).collect();
             let tail = match self.next_action {
                 FastQsoNextAction::SendTuNext => match &self.preferred_next_call {
                     Some(nc) => format!(" | [t] TU+Next {nc}"),
@@ -1153,6 +1173,18 @@ impl FastQsoGuidance {
                         String::new()
                     }
                 }
+            };
+            let max_pill = 76usize.saturating_sub(tail.chars().count());
+            let short_pill = if pill.chars().count() > max_pill {
+                if max_pill > 1 {
+                    let mut s: String = pill.chars().take(max_pill - 1).collect();
+                    s.push('…');
+                    s
+                } else {
+                    pill.chars().take(max_pill).collect()
+                }
+            } else {
+                pill.clone()
             };
             return (format!("{short_pill}{tail}"), *st);
         }
@@ -1874,7 +1906,10 @@ pub fn is_dupe_qso_with_peer_ref(
             return false;
         }
         let logged_peer_ref = e.sig_info.trim();
-        if !peer_ref.is_empty() && !logged_peer_ref.eq_ignore_ascii_case(peer_ref) {
+        if !peer_ref.is_empty()
+            && !logged_peer_ref.is_empty()
+            && !logged_peer_ref.eq_ignore_ascii_case(peer_ref)
+        {
             return false;
         }
         if current_band.is_empty() {
@@ -1945,11 +1980,7 @@ pub fn compute_activation_stats(
                 .freq_hz
                 .and_then(amateur_band_for_freq_hz)
                 .unwrap_or("");
-            let peer_ref = e.sig_info.trim().to_ascii_uppercase();
-            format!(
-                "{base}|{band}|{}|{peer_ref}",
-                e.submode.trim().to_ascii_uppercase()
-            )
+            format!("{base}|{band}|{}", e.submode.trim().to_ascii_uppercase())
         } else {
             base
         };
@@ -2437,12 +2468,32 @@ mod tests {
         );
         assert_eq!(g_cas.next_action, FastQsoNextAction::CallCq);
 
-        // TUI compact line stays <= 76 chars and never contains mouse-only "Click" text
+        // TUI compact line stays <= 76 chars, never contains mouse-only "Click", and uses full
+        // 76-char budget instead of chopping 50+ char pills at 48 chars (Grok PR #185 Low #2).
         let (tui_line, _) = g0.tui_compact_line(FieldQsoRole::Activator, true);
         assert!(tui_line.chars().count() <= 76, "too long: {tui_line}");
         assert!(!tui_line.to_ascii_lowercase().contains("click"));
+        let long_pill_g = FastQsoGuidance {
+            steps: g0.steps.clone(),
+            next_action: FastQsoNextAction::Wait,
+            coach_hint: String::new(),
+            status_pill: Some((
+                "✓ Copied by K7POTA · Stand by (0:15) · K7POTA working N7XYZ".into(),
+                QsoStepState::Waiting,
+            )),
+            hunter_cooldown_sec: 0,
+            activator_cooldown_sec: 0,
+            preferred_next_call: None,
+        };
+        let (tui_long, _) = long_pill_g.tui_compact_line(FieldQsoRole::Hunter, true);
+        assert!(
+            tui_long.contains("working N7XYZ") && tui_long.chars().count() <= 76,
+            "59-char pill with empty tail must not be truncated at 48 chars: {tui_long}"
+        );
 
-        // P2P rover credit in compute_activation_stats + empty -> park ref non-dupe
+        // Grok PR #185 Medium #2: empty sig_info -> park ref IS a dupe (prevents double-count),
+        // while park A -> park B rover IS a fresh P2P QSO, and POTA activation unique count stays
+        // strictly unique by (call, band, submode).
         let rover_log = vec![
             QsoLogEntry {
                 call: "K7ROV".into(),
@@ -2479,11 +2530,15 @@ mod tests {
             },
         ];
         assert!(
-            !is_dupe_qso_with_peer_ref(&rover_log[..1], "K7ROV", "40m", "US-1234", "US-5678", today),
-            "home contact followed by park activation from same call must not be a dupe"
+            is_dupe_qso_with_peer_ref(&rover_log[..1], "K7ROV", "40m", "US-1234", "US-5678", today),
+            "earlier QSO with empty sig_info followed by same call with park ref must be treated as dupe"
+        );
+        assert!(
+            !is_dupe_qso_with_peer_ref(&rover_log[1..2], "K7ROV", "40m", "US-1234", "US-9999", today),
+            "rover moving from US-5678 to US-9999 is a fresh non-dupe P2P QSO"
         );
         let stats = compute_activation_stats(&rover_log, &act_cfg, today);
-        assert_eq!(stats.unique_calls_today, 3);
+        assert_eq!(stats.unique_calls_today, 1);
         assert_eq!(stats.p2p_count, 2);
     }
 }

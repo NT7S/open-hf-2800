@@ -1025,6 +1025,10 @@ pub struct AppState {
     /// so `AppController` bumps `ohfd_hop_gen` and aborts any active hop TX.
     pub(crate) pending_ohfd_hop_gen_bump: bool,
     pub(crate) pending_ohfd_hop_abort: bool,
+    /// Shared monotonic Auto-CQ generation counter (also held by `AppController`) so any
+    /// `apply_event` stop-on-reply or link-active transition immediately invalidates in-flight
+    /// worker ticks before they can transmit.
+    pub(crate) auto_cq_gen: Arc<AtomicU64>,
     pub update_state: UpdateState,
     pub update_restart_requested: bool,
     pub gpu_adapter_info: Option<String>,
@@ -1313,6 +1317,7 @@ impl AppState {
             recent_dgram_acks: VecDeque::with_capacity(32),
             pending_ohfd_hop_gen_bump: false,
             pending_ohfd_hop_abort: false,
+            auto_cq_gen: Arc::new(AtomicU64::new(0)),
             update_state: UpdateState::Idle,
             update_restart_requested: false,
             gpu_adapter_info: None,
@@ -1623,6 +1628,10 @@ impl AppState {
             if let Some(term) = next {
                 m.tx_status = Some(term);
             }
+        }
+        if self.auto_cq.active {
+            self.auto_cq.stop(reason);
+            self.auto_cq_gen.fetch_add(1, Ordering::SeqCst);
         }
         if self.ohfd_repeat.active {
             self.ohfd_repeat.stop(reason);
@@ -2237,6 +2246,7 @@ impl AppState {
                 if self.auto_cq.active && state != "IDLE" {
                     let reason = format!("Link active: {state} ({p})");
                     self.auto_cq.stop(reason.clone());
+                    self.auto_cq_gen.fetch_add(1, Ordering::SeqCst);
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
                 }
@@ -2407,6 +2417,7 @@ impl AppState {
                 if self.auto_cq.active && self.auto_cq.stop_on_reply && addressed_to_us {
                     let reason = format!("Reply received from {src}");
                     self.auto_cq.stop(reason.clone());
+                    self.auto_cq_gen.fetch_add(1, Ordering::SeqCst);
                     self.push_chat("AUTO-CQ", format!("Stopped automatically ({reason})"), false, true);
                     self.set_last_notice(format!("Auto-CQ stopped: {reason}"));
                 }
@@ -4033,12 +4044,10 @@ impl AppController {
         portable_dir: Option<PathBuf>,
         wake_ui: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
+        let app_state = AppState::with_location(config, profile_name, portable_dir);
+        let auto_cq_gen = Arc::clone(&app_state.auto_cq_gen);
         Self {
-            state: Arc::new(Mutex::new(AppState::with_location(
-                config,
-                profile_name,
-                portable_dir,
-            ))),
+            state: Arc::new(Mutex::new(app_state)),
             daemon_logs: Arc::new(Mutex::new(VecDeque::with_capacity(400))),
             lifecycle_mu: Mutex::new(()),
             lifecycle_starting: AtomicBool::new(false),
@@ -4048,7 +4057,7 @@ impl AppController {
             qsy_mu: Arc::new(Mutex::new(())),
             qsy_gen: Arc::new(AtomicU64::new(0)),
             stream2_queue: Arc::new(Stream2RpcQueue::new()),
-            auto_cq_gen: Arc::new(AtomicU64::new(0)),
+            auto_cq_gen,
             ohfd_repeat_gen: Arc::new(AtomicU64::new(0)),
             ohfd_hop_gen: Arc::new(AtomicU64::new(0)),
             update_relaunch: AtomicBool::new(true),
@@ -4721,13 +4730,30 @@ impl AppController {
     }
 
     pub fn send_dgram(&self, dst: &str, text: &str, stream_id: u8, gear: Option<String>, carrier_hz: Option<f32>) {
+        self.send_dgram_inner(dst, text, stream_id, gear, carrier_hz, None);
+    }
+
+    pub(crate) fn send_dgram_inner(
+        &self,
+        dst: &str,
+        text: &str,
+        stream_id: u8,
+        gear: Option<String>,
+        carrier_hz: Option<f32>,
+        required_auto_cq_gen: Option<u64>,
+    ) -> bool {
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            return;
+            return false;
         }
         let dst_norm = dst.trim().to_ascii_uppercase();
         let (chat_id, submit_epoch) = {
             let mut st = self.state.lock().unwrap();
+            if let Some(req_gen) = required_auto_cq_gen {
+                if self.auto_cq_gen.load(Ordering::SeqCst) != req_gen || !st.auto_cq.active {
+                    return false;
+                }
+            }
             let mc = st.config.callsign.clone();
             let epoch = st.conn_epoch;
             // Match `engine.rs` send_datagram carrier selection: narrow gears honor explicit
@@ -4780,7 +4806,23 @@ impl AppController {
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
+        let acq_gen = Arc::clone(&self.auto_cq_gen);
         thread::spawn(move || {
+            if let Some(req_gen) = required_auto_cq_gen {
+                if acq_gen.load(Ordering::SeqCst) != req_gen {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "canceled".into(),
+                                reason: "Auto-CQ stopped".into(),
+                            });
+                        }
+                    }
+                    wake();
+                    return;
+                }
+            }
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
                     if let Some(m) = s.chat_mut_by_id(chat_id) {
@@ -4854,6 +4896,7 @@ impl AppController {
             }
             wake();
         });
+        true
     }
 
     /// Update and persist the Field / POTA / SOTA Fast-QSO configuration.
@@ -4952,8 +4995,35 @@ impl AppController {
     /// enabled, or formatted text in Casual mode), honoring explicit narrow gear selection or
     /// auto-selecting `N1` on narrow slots.
     pub fn send_fast_qso_cq(&self, carrier_hz: Option<f32>) {
+        self.send_fast_qso_cq_inner(carrier_hz, None);
+    }
+
+    /// Send a Rapid / Field QSO `CQ` burst, optionally gated on an active `Auto-CQ` generation
+    /// counter so a worker tick invalidated by stop-on-reply or a newly started QSO can never
+    /// transmit or clear active QSO state.
+    pub(crate) fn send_fast_qso_cq_inner(
+        &self,
+        carrier_hz: Option<f32>,
+        required_auto_cq_gen: Option<u64>,
+    ) -> bool {
         let (my_call, my_grid, cfg, casual_tmpl, eff_slot, narrow_only) = {
             let mut st = self.state.lock().unwrap();
+            if let Some(req_gen) = required_auto_cq_gen {
+                if self.auto_cq_gen.load(Ordering::SeqCst) != req_gen
+                    || !st.auto_cq.active
+                    || st.pota_qso.active.is_some()
+                {
+                    return false;
+                }
+            }
+            if let Some(peer) = st.pota_qso.in_flight_peer().map(str::to_owned) {
+                st.set_last_notice(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or click Clear to override."
+                ));
+                drop(st);
+                (self.wake_ui)();
+                return false;
+            }
             // Starting a fresh CQ begins a new cycle: clear any previous completed/active QSO
             // state so the guided progression resets cleanly to Step 1.
             st.pota_qso.active = None;
@@ -4972,7 +5042,7 @@ impl AppController {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("Set your callsign in Setup before transmitting CQ.");
             (self.wake_ui)();
-            return;
+            return false;
         }
         let explicit_narrow = cfg.narrow_gear != crate::pota_qso::NarrowQsoGear::Auto;
         let is_narrow = explicit_narrow
@@ -5017,7 +5087,8 @@ impl AppController {
             0,
             None,
             None,
-        );
+            required_auto_cq_gen,
+        )
     }
 
     /// Send a unicast 2-turn Fast-QSO exchange (`CALL`, `EXCH`, `REXCH`, `TU`, `TUNEXT`, `AGN`)
@@ -5044,6 +5115,18 @@ impl AppController {
             return;
         }
         let stage_up = stage.trim().to_ascii_uppercase();
+        if let Some(in_flight_peer) = {
+            let st = self.state.lock().unwrap();
+            st.pota_qso.in_flight_peer().map(str::to_owned)
+        } {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {in_flight_peer} is in progress — wait for ACK/timeout or click Clear to override."
+            ));
+            drop(st);
+            (self.wake_ui)();
+            return;
+        }
         let (
             my_call,
             my_grid,
@@ -5302,6 +5385,7 @@ impl AppController {
             max_retries,
             retry_timeout,
             Some(active_ctx),
+            None,
         );
     }
 
@@ -5309,8 +5393,9 @@ impl AppController {
     /// sending `EXCH` if no prior peer exists) and immediately send exchange to the next waiting
     /// non-dupe caller in `pota_qso.pileup` in a single narrow burst!
     pub fn send_fast_qso_tu_next(&self, current_peer: &str) -> Option<String> {
-        let (eff_cur, next_entry) = {
+        let (in_flight_peer, eff_cur, next_entry) = {
             let st = self.state.lock().unwrap();
+            let in_flight = st.pota_qso.in_flight_peer().map(str::to_owned);
             let cur = if !current_peer.trim().is_empty() {
                 current_peer.trim().to_ascii_uppercase()
             } else {
@@ -5321,8 +5406,17 @@ impl AppController {
                     .unwrap_or_default()
             };
             let next = st.pota_qso.next_pileup_excluding(&cur).cloned();
-            (cur, next)
+            (in_flight, cur, next)
         };
+        if let Some(peer) = in_flight_peer {
+            let mut st = self.state.lock().unwrap();
+            st.set_last_notice(format!(
+                "Waiting for {peer}'s ACK — let it finish before TU + Next (or click Clear to override)."
+            ));
+            drop(st);
+            (self.wake_ui)();
+            return None;
+        }
         let Some(next) = next_entry else {
             let mut st = self.state.lock().unwrap();
             st.set_last_notice("No other waiting stations in the pileup queue for TU+Next.");
@@ -5366,9 +5460,15 @@ impl AppController {
         max_retries: u8,
         retry_timeout_sec: Option<f64>,
         active_ctx: Option<crate::pota_qso::ActiveFastQso>,
-    ) {
+        required_auto_cq_gen: Option<u64>,
+    ) -> bool {
         let (chat_id, submit_epoch) = {
             let mut st = self.state.lock().unwrap();
+            if let Some(req_gen) = required_auto_cq_gen {
+                if self.auto_cq_gen.load(Ordering::SeqCst) != req_gen || !st.auto_cq.active {
+                    return false;
+                }
+            }
             let mc = st.config.callsign.trim().to_ascii_uppercase();
             let epoch = st.conn_epoch;
             let is_narrow_gear = ohf_proto::GearId::from_str_id(&gear)
@@ -5437,7 +5537,23 @@ impl AppController {
         let conn = self.conn.lock().unwrap().clone();
         let st_c = Arc::clone(&self.state);
         let wake = Arc::clone(&self.wake_ui);
+        let acq_gen = Arc::clone(&self.auto_cq_gen);
         thread::spawn(move || {
+            if let Some(req_gen) = required_auto_cq_gen {
+                if acq_gen.load(Ordering::SeqCst) != req_gen {
+                    if let Ok(mut s) = st_c.lock() {
+                        if let Some(m) = s.chat_mut_by_id(chat_id) {
+                            m.tx_status = Some(ChatTxStatus::Terminal {
+                                seq: None,
+                                state: "canceled".into(),
+                                reason: "Auto-CQ stopped".into(),
+                            });
+                        }
+                    }
+                    wake();
+                    return;
+                }
+            }
             let Some(c) = conn else {
                 if let Ok(mut s) = st_c.lock() {
                     if let Some(m) = s.chat_mut_by_id(chat_id) {
@@ -5721,6 +5837,7 @@ impl AppController {
             flush_pending_auto_logs_with(&st_c, append_adif);
             wake();
         });
+        true
     }
 
     /// Undo the most recent auto-logged QSO: cancels any unflushed pending write, tombstones any
@@ -9911,10 +10028,11 @@ impl AppController {
         timeout_min: u32,
         stop_on_reply: bool,
     ) {
-        let (is_hunter, preview, gear) = {
+        let (is_hunter, in_flight_peer, preview, gear) = {
             let st = self.state.lock().unwrap();
             let cfg = &st.config.pota_qso;
             let is_hunter = cfg.effective_role() == crate::pota_qso::FieldQsoRole::Hunter;
+            let in_flight = st.pota_qso.in_flight_peer().map(str::to_owned);
             let my_call = st.config.callsign.trim().to_ascii_uppercase();
             let my_grid = st.config.grid.trim().to_ascii_uppercase();
             let preview = crate::pota_qso::format_field_cq_text(
@@ -9932,13 +10050,20 @@ impl AppController {
             } else {
                 "G2".to_owned()
             };
-            (is_hunter, preview, gear)
+            (is_hunter, in_flight, preview, gear)
         };
         if is_hunter {
             self.state
                 .lock()
                 .unwrap()
                 .set_last_notice("Switch Role to Activator before starting Field Auto-CQ.");
+            (self.wake_ui)();
+            return;
+        }
+        if let Some(peer) = in_flight_peer {
+            self.state.lock().unwrap().set_last_notice(format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or click Clear to override."
+            ));
             (self.wake_ui)();
             return;
         }
@@ -10139,6 +10264,13 @@ impl AppController {
                                 let seed = auto_cq_entropy_seed(&st.config.callsign, st.auto_cq.sent_count);
                                 st.auto_cq.next_tx_at = Some(now + auto_cq_busy_defer_delay(seed));
                                 wake_now = true;
+                            } else if st.auto_cq.field_fast_qso && st.pota_qso.active.is_some() {
+                                // A QSO started while Auto-CQ was pending: stop cleanly rather
+                                // than transmitting a stale CQ or clearing the active QSO.
+                                st.auto_cq.stop("Fast-QSO active");
+                                st.auto_cq_gen.fetch_add(1, Ordering::SeqCst);
+                                should_exit = true;
+                                wake_now = true;
                             } else {
                                 st.auto_cq.deferred_busy = false;
                                 if st.auto_cq.field_fast_qso {
@@ -10172,11 +10304,6 @@ impl AppController {
                                 } else {
                                     st.narrow_auto_cq_gear_if_needed();
                                 }
-                                st.auto_cq.sent_count += 1;
-                                st.last_auto_cq_tx_at = Some(now);
-                                let iv = st.auto_cq.interval_sec;
-                                let seed = auto_cq_entropy_seed(&st.config.callsign, st.auto_cq.sent_count);
-                                st.auto_cq.next_tx_at = Some(now + auto_cq_jittered_interval(iv, seed));
                                 fire_cq = Some((
                                     st.auto_cq.message.clone(),
                                     st.auto_cq.stream_id,
@@ -10190,10 +10317,23 @@ impl AppController {
                     }
 
                     if let Some((txt, sid, g, slot, is_field_fast)) = fire_cq {
-                        if is_field_fast {
-                            ctrl_c.send_fast_qso_cq(Some(slot));
+                        let sent = if is_field_fast {
+                            ctrl_c.send_fast_qso_cq_inner(Some(slot), Some(my_gen))
                         } else {
-                            ctrl_c.send_dgram("CQ", &txt, sid, Some(g), Some(slot));
+                            ctrl_c.send_dgram_inner("CQ", &txt, sid, Some(g), Some(slot), Some(my_gen))
+                        };
+                        if sent {
+                            let mut st = ctrl_c.state.lock().unwrap();
+                            if ctrl_c.auto_cq_gen.load(Ordering::SeqCst) == my_gen && st.auto_cq.active {
+                                let now = Instant::now();
+                                st.auto_cq.sent_count += 1;
+                                st.last_auto_cq_tx_at = Some(now);
+                                let iv = st.auto_cq.interval_sec;
+                                let seed =
+                                    auto_cq_entropy_seed(&st.config.callsign, st.auto_cq.sent_count);
+                                st.auto_cq.next_tx_at =
+                                    Some(now + auto_cq_jittered_interval(iv, seed));
+                            }
                         }
                     }
                     if wake_now || last_ui_tick.elapsed() >= Duration::from_secs(1) {
