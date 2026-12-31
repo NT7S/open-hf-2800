@@ -72,6 +72,16 @@ pub const DEFAULT_FAST_QSO_RETRIES: u8 = 2;
 /// Maximum automatic Chase `rv=3` retries supported by `ohf-l2`.
 pub const MAX_FAST_QSO_RETRIES: u8 = 3;
 
+/// Hunter post-SACK queue standby cooldown (seconds) before `Call` re-enables for a retry
+/// when the Activator has already ACKed our Turn-1 call and placed us in their pileup queue.
+pub const HUNTER_QACK_STANDBY_SECS: u64 = 60;
+
+/// Hunter cooldown (seconds) when Quick-ACK is OFF (no automatic L2 SACK).
+pub const HUNTER_CLASSIC_COOLDOWN_SECS: u64 = 25;
+
+/// Activator cooldown (seconds) after sending `EXCH` when Quick-ACK is OFF before re-enabling retry.
+pub const ACTIVATOR_CLASSIC_COOLDOWN_SECS: u64 = 20;
+
 /// Activity profile for Rapid / Field QSO operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -276,6 +286,16 @@ impl PotaQsoConfig {
     pub fn sanitize(&mut self) {
         self.my_ref = self.my_ref.trim().to_ascii_uppercase();
         self.max_retries = self.max_retries.min(MAX_FAST_QSO_RETRIES);
+    }
+
+    /// Effective Fast-QSO role: `Casual` mode always behaves as `Activator` (neutral CQ/Reply)
+    /// so a previously selected `Hunter` role in Field mode never leaks into `Casual` mode.
+    pub const fn effective_role(&self) -> FieldQsoRole {
+        if matches!(self.mode, FieldQsoMode::Casual) {
+            FieldQsoRole::Activator
+        } else {
+            self.role
+        }
     }
 
     /// Whether outgoing `StreamId::Qso` payloads should use compact CBOR.
@@ -866,6 +886,18 @@ pub enum FastQsoAckPhase {
 }
 
 impl FastQsoAckPhase {
+    /// True while a Fast-QSO burst is actively submitting, queued, transmitting, or awaiting an
+    /// automatic L2 `SACK` / Chase `rv=3` retry (so starting another TX would abandon it).
+    pub const fn is_in_flight(&self) -> bool {
+        matches!(
+            self,
+            Self::Submitting
+                | Self::Queued { .. }
+                | Self::Transmitting { .. }
+                | Self::WaitingAck { .. }
+        )
+    }
+
     pub fn short_label(&self) -> String {
         match self {
             Self::Idle => "Idle".to_owned(),
@@ -936,9 +968,92 @@ pub struct PotaQsoState {
     /// Last `OHFD30` self-spot timestamp (UTC) for operator feedback.
     pub last_spot_utc: Option<DateTime<Utc>>,
     pub last_spot_summary: String,
+    /// Hunter anti-spam queue standby tracking (armed after Turn-1 SACK or classic TX).
+    pub hunter_standby_peer: String,
+    pub hunter_standby_started: Option<std::time::Instant>,
+    pub hunter_standby_until: Option<std::time::Instant>,
+    pub hunter_standby_working_other: Option<String>,
+    pub hunter_early_unlock_reason: Option<String>,
+    /// True in Hunter Quick-ACK OFF (3-turn) mode after receiving Activator's `EXCH` reply,
+    /// signaling the UI to highlight `Next -> RR73`.
+    pub hunter_awaiting_rr73_for: String,
+    /// Activator short cooldown when Quick-ACK is OFF (cleared on any RX from active peer).
+    pub activator_cooldown_until: Option<std::time::Instant>,
+    /// Callsign of the most recently completed Fast-QSO (for explicit Logged vs Dupe feedback).
+    pub last_completed_call: String,
+    /// True when the most recently completed Fast-QSO skipped auto-log because it was a dupe.
+    pub last_completed_was_dupe: bool,
+    /// True when the most recently completed Fast-QSO was auto-logged to ADIF (false when
+    /// `auto_log_on_ack` was disabled or skipped as a dupe).
+    pub last_completed_auto_logged: bool,
 }
 
 impl PotaQsoState {
+    /// Returns the peer callsign if a Fast-QSO burst is currently in-flight (`Submitting`,
+    /// `Queued`, `Transmitting`, or `WaitingAck`).
+    pub fn in_flight_peer(&self) -> Option<&str> {
+        self.active
+            .as_ref()
+            .filter(|a| a.phase.is_in_flight())
+            .map(|a| a.peer_call.as_str())
+    }
+
+    pub fn clear_completed(&mut self) {
+        self.last_completed_call.clear();
+        self.last_completed_was_dupe = false;
+        self.last_completed_auto_logged = false;
+    }
+
+    pub fn clear_hunter_standby(&mut self) {
+        self.hunter_standby_peer.clear();
+        self.hunter_standby_started = None;
+        self.hunter_standby_until = None;
+        self.hunter_standby_working_other = None;
+        self.hunter_early_unlock_reason = None;
+        self.hunter_awaiting_rr73_for.clear();
+    }
+
+    pub fn hunter_cooldown_remaining_sec(&self, peer_call: &str, now: std::time::Instant) -> u64 {
+        if self.hunter_standby_peer.is_empty()
+            || !same_station_callsign(&self.hunter_standby_peer, peer_call)
+        {
+            return 0;
+        }
+        let Some(until) = self.hunter_standby_until else {
+            return 0;
+        };
+        if until <= now {
+            0
+        } else {
+            until.saturating_duration_since(now).as_secs().max(1)
+        }
+    }
+
+    pub fn hunter_standby_elapsed_sec(
+        &self,
+        peer_call: &str,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        if self.hunter_standby_peer.is_empty()
+            || !same_station_callsign(&self.hunter_standby_peer, peer_call)
+        {
+            return None;
+        }
+        self.hunter_standby_started
+            .map(|t| now.saturating_duration_since(t).as_secs())
+    }
+
+    pub fn activator_cooldown_remaining_sec(&self, now: std::time::Instant) -> u64 {
+        let Some(until) = self.activator_cooldown_until else {
+            return 0;
+        };
+        if until <= now {
+            0
+        } else {
+            until.saturating_duration_since(now).as_secs().max(1)
+        }
+    }
+
     pub fn upsert_pileup(&mut self, entry: PileupEntry) {
         if let Some(pos) = self
             .pileup
@@ -976,35 +1091,825 @@ impl PotaQsoState {
         today_utc: NaiveDate,
     ) {
         for item in &mut self.pileup {
-            item.is_dupe = is_dupe_qso(
+            item.is_dupe = is_dupe_qso_with_peer_ref(
                 qso_log,
                 &item.call,
                 current_band,
                 current_my_ref,
+                &item.sig_info,
                 today_utc,
             );
         }
     }
 }
 
+/// Visual state for one step in the guided Rapid QSO progression bar (shared across GUI & TUI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QsoStepState {
+    Done,
+    Active,
+    Waiting,
+    Error,
+    Upcoming,
+}
+
+/// Single step in the 4-step Rapid QSO progression strip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QsoProgressStep {
+    pub title: &'static str,
+    pub subtitle: String,
+    pub state: QsoStepState,
+}
+
+/// Primary recommended operator action for button highlighting across GUI & TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastQsoNextAction {
+    CallCq,
+    PickStation,
+    SendExchange,
+    SendTuNext,
+    SendRr73,
+    Wait,
+}
+
+/// Snapshot of guided Rapid QSO progression computed purely from shared `ohf-app` state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastQsoGuidance {
+    pub steps: [QsoProgressStep; 4],
+    pub next_action: FastQsoNextAction,
+    pub coach_hint: String,
+    pub status_pill: Option<(String, QsoStepState)>,
+    pub hunter_cooldown_sec: u64,
+    pub activator_cooldown_sec: u64,
+    pub preferred_next_call: Option<String>,
+}
+
+impl FastQsoGuidance {
+    /// Compact, keyboard-oriented summary (`<= 76` chars) for 80x24 TUI rendering so status
+    /// and key hints never clip and mouse-only wording ("Click ...") never appears in `ohf-tui`.
+    pub fn tui_compact_line(&self, role: FieldQsoRole, qack: bool) -> (String, QsoStepState) {
+        if let Some((pill, st)) = &self.status_pill {
+            let tail = match self.next_action {
+                FastQsoNextAction::SendTuNext => match &self.preferred_next_call {
+                    Some(nc) => format!(" | [t] TU+Next {nc}"),
+                    None => " | [t] TU+Next".into(),
+                },
+                FastQsoNextAction::CallCq => " | [c] CQ [a] AutoCQ".into(),
+                FastQsoNextAction::SendRr73 => " | [r] RR73".into(),
+                FastQsoNextAction::SendExchange => {
+                    if role == FieldQsoRole::Hunter {
+                        " | [w] Re-Call".into()
+                    } else {
+                        " | [w] Retry".into()
+                    }
+                }
+                FastQsoNextAction::PickStation => " | [w] Work [x] Dismiss".into(),
+                FastQsoNextAction::Wait => {
+                    if self.hunter_cooldown_sec > 0 {
+                        format!(" | Wait {}s", self.hunter_cooldown_sec)
+                    } else if self.activator_cooldown_sec > 0 {
+                        format!(" | Wait {}s", self.activator_cooldown_sec)
+                    } else {
+                        String::new()
+                    }
+                }
+            };
+            let max_pill = 76usize.saturating_sub(tail.chars().count());
+            let short_pill = if pill.chars().count() > max_pill {
+                if max_pill > 1 {
+                    let mut s: String = pill.chars().take(max_pill - 1).collect();
+                    s.push('…');
+                    s
+                } else {
+                    pill.chars().take(max_pill).collect()
+                }
+            } else {
+                pill.clone()
+            };
+            return (format!("{short_pill}{tail}"), *st);
+        }
+
+        match self.next_action {
+            FastQsoNextAction::CallCq => (
+                "▶ [c] CQ  [a] AutoCQ  [p] Spot  [g] Gear  [u] Undo".into(),
+                QsoStepState::Active,
+            ),
+            FastQsoNextAction::PickStation => {
+                if role == FieldQsoRole::Hunter {
+                    (
+                        "▶ [w] Call Activator  [x] Dismiss  [g] Gear  [u] Undo".into(),
+                        QsoStepState::Active,
+                    )
+                } else {
+                    (
+                        "▶ [w] Work caller  [x] Dismiss  [c] CQ  [g] Gear".into(),
+                        QsoStepState::Active,
+                    )
+                }
+            }
+            FastQsoNextAction::SendExchange => {
+                if role == FieldQsoRole::Hunter {
+                    (
+                        if qack {
+                            "▶ [w] Call (EXCH+ACK)  [x] Dismiss  [g] Gear".into()
+                        } else {
+                            "▶ [w] Call (EXCH)  [x] Dismiss  [g] Gear".into()
+                        },
+                        QsoStepState::Active,
+                    )
+                } else {
+                    (
+                        if qack {
+                            "▶ [w] EXCH+73 (ACK)  [t] TU+Next  [x] Dismiss".into()
+                        } else {
+                            "▶ [w] Send EXCH  [r] RR73  [t] TU+Next".into()
+                        },
+                        QsoStepState::Active,
+                    )
+                }
+            }
+            FastQsoNextAction::SendTuNext => {
+                let next_s = self
+                    .preferred_next_call
+                    .as_deref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default();
+                (
+                    format!("▶ [t] TU+Next{next_s}  [c] CQ  [u] Undo"),
+                    QsoStepState::Active,
+                )
+            }
+            FastQsoNextAction::SendRr73 => (
+                "▶ [r] Send RR73 (confirm & log)  [u] Undo".into(),
+                QsoStepState::Active,
+            ),
+            FastQsoNextAction::Wait => (
+                "● Waiting...  [a] Stop AutoCQ  [x] Dismiss".into(),
+                QsoStepState::Waiting,
+            ),
+        }
+    }
+}
+
+/// Compute the guided 4-step Rapid QSO progression, next highlighted button, status pill, and
+/// plain-English coach hint for both `ohf-gui` and `ohf-tui` (zero duplicated frontend logic).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_fast_qso_guidance(
+    cfg: &PotaQsoConfig,
+    pota: &PotaQsoState,
+    selected_call: &str,
+    auto_cq_active: bool,
+    auto_cq_sent: u32,
+    auto_cq_next_sec: u64,
+    now: std::time::Instant,
+) -> FastQsoGuidance {
+    let qack = cfg.effective_quick_ack();
+    let sel_trim = selected_call.trim();
+    let active_peer = pota
+        .active
+        .as_ref()
+        .map(|a| a.peer_call.as_str())
+        .unwrap_or("");
+    let eff_peer = if !sel_trim.is_empty() {
+        sel_trim
+    } else {
+        active_peer
+    };
+    let active_matches_sel = pota
+        .active
+        .as_ref()
+        .is_some_and(|a| eff_peer.is_empty() || same_station_callsign(&a.peer_call, eff_peer));
+    let aq = if active_matches_sel {
+        pota.active.as_ref()
+    } else {
+        None
+    };
+
+    let eff_role = cfg.effective_role();
+    let hunter_cd = if eff_role == FieldQsoRole::Hunter && !eff_peer.is_empty() {
+        pota.hunter_cooldown_remaining_sec(eff_peer, now)
+    } else {
+        0
+    };
+    let act_cd = if eff_role == FieldQsoRole::Activator && !qack {
+        pota.activator_cooldown_remaining_sec(now)
+    } else {
+        0
+    };
+    let preferred_next_call = if !eff_peer.is_empty() {
+        pota.next_pileup_excluding(eff_peer).map(|e| e.call.clone())
+    } else {
+        pota.pileup
+            .iter()
+            .find(|e| !e.is_dupe)
+            .or_else(|| pota.pileup.front())
+            .map(|e| e.call.clone())
+    };
+
+    let completed_matches = !pota.last_completed_call.is_empty()
+        && (eff_peer.is_empty()
+            || same_station_callsign(&pota.last_completed_call, eff_peer));
+
+    let fmt_mmss = |secs: u64| format!("{}:{:02}", secs / 60, secs % 60);
+
+    match eff_role {
+        FieldQsoRole::Activator => {
+            let cq_sub = if auto_cq_active {
+                format!("Auto-CQ #{auto_cq_sent} · next {auto_cq_next_sec}s")
+            } else {
+                "Announce park on slot".to_owned()
+            };
+            let mut steps = if qack {
+                [
+                    QsoProgressStep {
+                        title: "1. Call CQ",
+                        subtitle: cq_sub,
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "2. Pick Caller",
+                        subtitle: "Report already decoded".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "3. Send EXCH + 73",
+                        subtitle: "1 burst + ACK_REQ".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "4. Auto-SACK & Log",
+                        subtitle: "TU+Next or CQ again".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                ]
+            } else {
+                [
+                    QsoProgressStep {
+                        title: "1. Call CQ",
+                        subtitle: cq_sub,
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "2. Pick Caller",
+                        subtitle: "Select from pileup".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "3. Send EXCH",
+                        subtitle: "Wait for Hunter RR73".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "4. Copy RR73 & Log",
+                        subtitle: "TU+Next or CQ again".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                ]
+            };
+
+            // Determine phase for Activator
+            if let Some(a) = aq {
+                match &a.phase {
+                    FastQsoAckPhase::Submitting
+                    | FastQsoAckPhase::Queued { .. }
+                    | FastQsoAckPhase::Transmitting { .. }
+                    | FastQsoAckPhase::WaitingAck { .. } => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Done;
+                        steps[2].state = QsoStepState::Done;
+                        steps[3].state = QsoStepState::Waiting;
+                        let pill = format!(
+                            "{} {} ({}) {}",
+                            a.peer_call,
+                            a.stage,
+                            a.gear,
+                            a.phase.short_label()
+                        );
+                        let hint = if qack {
+                            format!(
+                                "Waiting for {}'s automatic L2 SACK (auto Chase RV3 retry if faded).",
+                                a.peer_call
+                            )
+                        } else {
+                            format!("Transmitting {} to {}...", a.stage, a.peer_call)
+                        };
+                        return FastQsoGuidance {
+                            steps,
+                            next_action: FastQsoNextAction::Wait,
+                            coach_hint: hint,
+                            status_pill: Some((pill, QsoStepState::Waiting)),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: act_cd,
+                            preferred_next_call,
+                        };
+                    }
+                    FastQsoAckPhase::NoAck { .. } | FastQsoAckPhase::Failed { .. } => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Done;
+                        steps[2].state = QsoStepState::Error;
+                        steps[3].state = QsoStepState::Upcoming;
+                        let pill = format!(
+                            "{} Not copied ({})",
+                            a.peer_call,
+                            a.phase.short_label()
+                        );
+                        return FastQsoGuidance {
+                            steps,
+                            next_action: FastQsoNextAction::SendExchange,
+                            coach_hint: format!(
+                                "{} did not ACK — click EXCH + 73 to retry, or pick another caller / Clear.",
+                                a.peer_call
+                            ),
+                            status_pill: Some((pill, QsoStepState::Error)),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: 0,
+                            preferred_next_call,
+                        };
+                    }
+                    FastQsoAckPhase::Acked { .. } => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Done;
+                        steps[2].state = QsoStepState::Done;
+                        steps[3].state = QsoStepState::Done;
+                        let is_dupe_done = completed_matches && pota.last_completed_was_dupe;
+                        let is_auto_logged = a.auto_logged
+                            || (completed_matches && pota.last_completed_auto_logged);
+                        let pill = if is_dupe_done {
+                            format!("✓ {} QSO Complete · Dupe (already logged today)", a.peer_call)
+                        } else if is_auto_logged {
+                            format!("✓ {} QSO Complete · Auto-Logged!", a.peer_call)
+                        } else if completed_matches {
+                            format!("✓ {} QSO Complete · click Log ADIF", a.peer_call)
+                        } else {
+                            format!("✓ {} ACKed ({})", a.peer_call, a.gear)
+                        };
+                        let (next_action, hint) = if let Some(next_c) = &preferred_next_call {
+                            (
+                                FastQsoNextAction::SendTuNext,
+                                format!(
+                                    "QSO Complete! Click TU + Next ({next_c}) to thank {} and answer {next_c} in 1 burst.",
+                                    a.peer_call
+                                ),
+                            )
+                        } else {
+                            (
+                                FastQsoNextAction::CallCq,
+                                if qack {
+                                    "QSO Complete! Pileup is empty — click CQ (or Auto-CQ) for the next caller.".into()
+                                } else {
+                                    "QSO Complete! Click optional RR73 or CQ for the next caller.".into()
+                                },
+                            )
+                        };
+                        return FastQsoGuidance {
+                            steps,
+                            next_action,
+                            coach_hint: hint,
+                            status_pill: Some((pill, QsoStepState::Done)),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: 0,
+                            preferred_next_call,
+                        };
+                    }
+                    FastQsoAckPhase::Idle if !qack && act_cd > 0 => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Done;
+                        steps[2].state = QsoStepState::Done;
+                        steps[3].state = QsoStepState::Waiting;
+                        return FastQsoGuidance {
+                            steps,
+                            next_action: FastQsoNextAction::Wait,
+                            coach_hint: format!(
+                                "Waiting for {}'s RR73 (retry unlocks in {act_cd}s or on reply).",
+                                a.peer_call
+                            ),
+                            status_pill: Some((
+                                format!("Waiting for {} RR73 ({act_cd}s)...", a.peer_call),
+                                QsoStepState::Waiting,
+                            )),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: act_cd,
+                            preferred_next_call,
+                        };
+                    }
+                    FastQsoAckPhase::Idle => {}
+                }
+            }
+
+            if completed_matches {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Done;
+                steps[2].state = QsoStepState::Done;
+                steps[3].state = QsoStepState::Done;
+                let pill = if pota.last_completed_was_dupe {
+                    format!(
+                        "✓ {} QSO Complete · Dupe (already logged today)",
+                        pota.last_completed_call
+                    )
+                } else if pota.last_completed_auto_logged {
+                    format!("✓ {} QSO Complete · Auto-Logged!", pota.last_completed_call)
+                } else {
+                    format!(
+                        "✓ {} QSO Complete · click Log ADIF",
+                        pota.last_completed_call
+                    )
+                };
+                let (next_action, hint) = if let Some(next_c) = &preferred_next_call {
+                    (
+                        FastQsoNextAction::SendTuNext,
+                        format!(
+                            "QSO Complete! Click TU + Next ({next_c}) to answer the next caller in 1 burst."
+                        ),
+                    )
+                } else {
+                    (
+                        FastQsoNextAction::CallCq,
+                        "QSO Complete! Pileup is empty — click CQ (or Auto-CQ) for the next caller."
+                            .into(),
+                    )
+                };
+                return FastQsoGuidance {
+                    steps,
+                    next_action,
+                    coach_hint: hint,
+                    status_pill: Some((pill, QsoStepState::Done)),
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            if !sel_trim.is_empty() {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Done;
+                steps[2].state = QsoStepState::Active;
+                let hint = if qack {
+                    format!(
+                        "Next: Click EXCH + 73 (ACK) to answer {sel_trim} (their modem auto-SACKs to complete)."
+                    )
+                } else {
+                    format!("Next: Click EXCH to send your report to {sel_trim}.")
+                };
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::SendExchange,
+                    coach_hint: hint,
+                    status_pill: None,
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: act_cd,
+                    preferred_next_call,
+                };
+            }
+
+            if !pota.pileup.is_empty() {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Active;
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::PickStation,
+                    coach_hint: format!(
+                        "Next: Click Work on a caller in the Narrow Pileup Queue ({} waiting; × to dismiss dupes).",
+                        pota.pileup.len()
+                    ),
+                    status_pill: None,
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            if auto_cq_active {
+                steps[0].state = QsoStepState::Waiting;
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::Wait,
+                    coach_hint: format!(
+                        "Auto-CQ active (#{auto_cq_sent} sent, next in {auto_cq_next_sec}s) — stops automatically when a Hunter replies."
+                    ),
+                    status_pill: Some((
+                        format!("Auto-CQ #{auto_cq_sent} · next {auto_cq_next_sec}s"),
+                        QsoStepState::Waiting,
+                    )),
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            steps[0].state = QsoStepState::Active;
+            FastQsoGuidance {
+                steps,
+                next_action: FastQsoNextAction::CallCq,
+                coach_hint:
+                    "Next: Click CQ (or Auto-CQ) to announce your park on the active slot."
+                        .into(),
+                status_pill: None,
+                hunter_cooldown_sec: 0,
+                activator_cooldown_sec: 0,
+                preferred_next_call,
+            }
+        }
+        FieldQsoRole::Hunter => {
+            let mut steps = if qack {
+                [
+                    QsoProgressStep {
+                        title: "1. Select Activator",
+                        subtitle: "Loads slot (no TX)".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "2. Call (EXCH+ACK)",
+                        subtitle: "1 click when clear".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "3. Stand By in Queue",
+                        subtitle: "Copied — wait turn".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "4. Auto-SACK & Log",
+                        subtitle: "QSO Complete — Done!".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                ]
+            } else {
+                [
+                    QsoProgressStep {
+                        title: "1. Select Activator",
+                        subtitle: "Loads slot (no TX)".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "2. Call (EXCH)",
+                        subtitle: "25s anti-spam guard".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "3. Copy EXCH -> RR73",
+                        subtitle: "Confirm & log".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                    QsoProgressStep {
+                        title: "4. Logged ✓",
+                        subtitle: "QSO Complete".into(),
+                        state: QsoStepState::Upcoming,
+                    },
+                ]
+            };
+
+            // 1. QSO Complete (Auto-Logged or Dupe)
+            if completed_matches {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Done;
+                steps[2].state = QsoStepState::Done;
+                steps[3].state = QsoStepState::Done;
+                let pill = if pota.last_completed_was_dupe {
+                    format!(
+                        "✓ {} QSO Complete · Dupe (already logged today)",
+                        pota.last_completed_call
+                    )
+                } else if pota.last_completed_auto_logged {
+                    format!("✓ {} QSO Complete · Auto-Logged!", pota.last_completed_call)
+                } else {
+                    format!(
+                        "✓ {} QSO Complete · click Log ADIF",
+                        pota.last_completed_call
+                    )
+                };
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::PickStation,
+                    coach_hint: if !pota.last_completed_was_dupe && !pota.last_completed_auto_logged
+                    {
+                        "QSO Complete! Auto-Log is off — click Log ADIF to save, or select another Activator.".into()
+                    } else if qack {
+                        "QSO Complete! Your modem auto-SACKed and logged the contact — no extra RR73 needed.".into()
+                    } else {
+                        "QSO Complete! Ready to select another Activator.".into()
+                    },
+                    status_pill: Some((pill, QsoStepState::Done)),
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            // 2. Classic 3-turn Hunter awaiting RR73 after receiving Activator's EXCH
+            if !qack
+                && !pota.hunter_awaiting_rr73_for.is_empty()
+                && (eff_peer.is_empty()
+                    || same_station_callsign(&pota.hunter_awaiting_rr73_for, eff_peer))
+            {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Done;
+                steps[2].state = QsoStepState::Active;
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::SendRr73,
+                    coach_hint: format!(
+                        "Activator {} sent their report — click RR73 to confirm and log.",
+                        pota.hunter_awaiting_rr73_for
+                    ),
+                    status_pill: Some((
+                        format!("{} report received — send RR73", pota.hunter_awaiting_rr73_for),
+                        QsoStepState::Active,
+                    )),
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            // 3. Active TX / Waiting Turn-1 SACK / No-ACK
+            if let Some(a) = aq {
+                match &a.phase {
+                    FastQsoAckPhase::Submitting
+                    | FastQsoAckPhase::Queued { .. }
+                    | FastQsoAckPhase::Transmitting { .. }
+                    | FastQsoAckPhase::WaitingAck { .. } => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Waiting;
+                        return FastQsoGuidance {
+                            steps,
+                            next_action: FastQsoNextAction::Wait,
+                            coach_hint: if qack {
+                                format!(
+                                    "Calling {} — waiting for their automatic L2 SACK...",
+                                    a.peer_call
+                                )
+                            } else {
+                                format!("Transmitting call to {}...", a.peer_call)
+                            },
+                            status_pill: Some((
+                                format!("{} {} ({}) {}", a.peer_call, a.stage, a.gear, a.phase.short_label()),
+                                QsoStepState::Waiting,
+                            )),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: 0,
+                            preferred_next_call,
+                        };
+                    }
+                    FastQsoAckPhase::NoAck { .. } | FastQsoAckPhase::Failed { .. } => {
+                        steps[0].state = QsoStepState::Done;
+                        steps[1].state = QsoStepState::Error;
+                        return FastQsoGuidance {
+                            steps,
+                            next_action: FastQsoNextAction::SendExchange,
+                            coach_hint: format!(
+                                "{} did not copy your call (No ACK) — wait for a clear gap or open slot, then click Re-Call.",
+                                a.peer_call
+                            ),
+                            status_pill: Some((
+                                format!("✗ {} Not copied ({}) — ready to retry", a.peer_call, a.phase.short_label()),
+                                QsoStepState::Error,
+                            )),
+                            hunter_cooldown_sec: 0,
+                            activator_cooldown_sec: 0,
+                            preferred_next_call,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+
+            // 4. Hunter In-Queue Standby (post-SACK 60s or classic 25s)
+            if !eff_peer.is_empty()
+                && !pota.hunter_standby_peer.is_empty()
+                && same_station_callsign(&pota.hunter_standby_peer, eff_peer)
+            {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Done;
+                if hunter_cd > 0 {
+                    steps[2].state = QsoStepState::Waiting;
+                    let elapsed = pota
+                        .hunter_standby_elapsed_sec(eff_peer, now)
+                        .unwrap_or(0);
+                    let working_tail = pota
+                        .hunter_standby_working_other
+                        .as_deref()
+                        .map(|other| format!(" · {eff_peer} working {other}"))
+                        .unwrap_or_default();
+                    let pill = format!(
+                        "✓ {} {eff_peer} · Stand by ({}){working_tail}",
+                        if qack { "Copied by" } else { "Called" },
+                        fmt_mmss(elapsed)
+                    );
+                    let hint = if let Some(other) = &pota.hunter_standby_working_other {
+                        format!(
+                            "{eff_peer} is working {other} — stand by, you are already in their queue (re-call unlocks in {hunter_cd}s or on fresh CQ)."
+                        )
+                    } else if qack {
+                        format!(
+                            "Stand by — you are in {eff_peer}'s pileup queue. Do not spam Call (re-call unlocks in {hunter_cd}s, or immediately if they call CQ again)."
+                        )
+                    } else {
+                        format!(
+                            "Waiting for {eff_peer}'s reply (re-call unlocks in {hunter_cd}s or on fresh CQ)."
+                        )
+                    };
+                    return FastQsoGuidance {
+                        steps,
+                        next_action: FastQsoNextAction::Wait,
+                        coach_hint: hint,
+                        status_pill: Some((pill, QsoStepState::Waiting)),
+                        hunter_cooldown_sec: hunter_cd,
+                        activator_cooldown_sec: 0,
+                        preferred_next_call,
+                    };
+                } else {
+                    steps[2].state = QsoStepState::Active;
+                    let why = pota
+                        .hunter_early_unlock_reason
+                        .as_deref()
+                        .unwrap_or(if qack {
+                            "No reply after 60s"
+                        } else {
+                            "No reply after 25s"
+                        });
+                    return FastQsoGuidance {
+                        steps,
+                        next_action: FastQsoNextAction::SendExchange,
+                        coach_hint: format!(
+                            "{why} — Re-Call is unlocked if you want to try {eff_peer} again."
+                        ),
+                        status_pill: Some((
+                            format!("↻ {why} — Re-Call unlocked"),
+                            QsoStepState::Active,
+                        )),
+                        hunter_cooldown_sec: 0,
+                        activator_cooldown_sec: 0,
+                        preferred_next_call,
+                    };
+                }
+            }
+
+            // 5. Activator selected — ready to Call
+            if !sel_trim.is_empty() {
+                steps[0].state = QsoStepState::Done;
+                steps[1].state = QsoStepState::Active;
+                return FastQsoGuidance {
+                    steps,
+                    next_action: FastQsoNextAction::SendExchange,
+                    coach_hint: format!(
+                        "Next: Click Call ({}) when ready to call {sel_trim}.",
+                        if qack { "EXCH + ACK" } else { "EXCH" }
+                    ),
+                    status_pill: None,
+                    hunter_cooldown_sec: 0,
+                    activator_cooldown_sec: 0,
+                    preferred_next_call,
+                };
+            }
+
+            // 6. Idle — waiting to pick an Activator
+            steps[0].state = QsoStepState::Active;
+            FastQsoGuidance {
+                steps,
+                next_action: FastQsoNextAction::PickStation,
+                coach_hint: if pota.pileup.is_empty() {
+                    "Listening across S1–S4 for Activator CQs...".into()
+                } else {
+                    "Next: Click Select on an Activator below (loads call, ref, SNR & slot without TX).".into()
+                },
+                status_pill: None,
+                hunter_cooldown_sec: 0,
+                activator_cooldown_sec: 0,
+                preferred_next_call,
+            }
+        }
+    }
+}
+
 /// POTA/SOTA standard duplicate check: same base callsign, same band (when known), same UTC date,
-/// and same `my_sig_info` park/summit ref (when set, so rovers moving parks never see false dupes).
-pub fn is_dupe_qso(
+/// same `my_sig_info` park/summit ref (when set, so rovers moving parks never see false dupes),
+/// and P2P/S2S peer-rover aware (when both logged and incoming `their_sig_info` are non-empty and
+/// differ, a rover calling from a new park/summit is a fresh valid P2P/S2S QSO, not a dupe).
+pub fn is_dupe_qso_with_peer_ref(
     qso_log: &[QsoLogEntry],
     call: &str,
     current_band: &str,
     current_my_ref: &str,
+    their_sig_info: &str,
     today_utc: NaiveDate,
 ) -> bool {
     if base_callsign(call).is_empty() {
         return false;
     }
     let my_ref = current_my_ref.trim();
+    let peer_ref = their_sig_info.trim();
     qso_log.iter().any(|e| {
         if !same_base_callsign(&e.call, call) || e.utc.date_naive() != today_utc {
             return false;
         }
         if !my_ref.is_empty() && !e.my_sig_info.trim().eq_ignore_ascii_case(my_ref) {
+            return false;
+        }
+        let logged_peer_ref = e.sig_info.trim();
+        if !peer_ref.is_empty()
+            && !logged_peer_ref.is_empty()
+            && !logged_peer_ref.eq_ignore_ascii_case(peer_ref)
+        {
             return false;
         }
         if current_band.is_empty() {
@@ -1015,6 +1920,17 @@ pub fn is_dupe_qso(
             None => true,
         }
     })
+}
+
+/// POTA/SOTA standard duplicate check without a peer park/summit ref.
+pub fn is_dupe_qso(
+    qso_log: &[QsoLogEntry],
+    call: &str,
+    current_band: &str,
+    current_my_ref: &str,
+    today_utc: NaiveDate,
+) -> bool {
+    is_dupe_qso_with_peer_ref(qso_log, call, current_band, current_my_ref, "", today_utc)
 }
 
 /// Compute today's UTC activation progress.
@@ -1029,7 +1945,8 @@ pub fn compute_activation_stats(
     cfg: &PotaQsoConfig,
     today_utc: NaiveDate,
 ) -> ActivationStats {
-    let target = if cfg.role == FieldQsoRole::Activator {
+    let eff_role = cfg.effective_role();
+    let target = if eff_role == FieldQsoRole::Activator {
         cfg.mode.activation_target()
     } else {
         0
@@ -1037,7 +1954,7 @@ pub fn compute_activation_stats(
     let my_ref = cfg.effective_my_sig_info();
     // An Activator in POTA/SOTA must configure My Ref before home/casual QSOs count toward a
     // park or summit activation target.
-    if cfg.role == FieldQsoRole::Activator && target > 0 && my_ref.is_empty() {
+    if eff_role == FieldQsoRole::Activator && target > 0 && my_ref.is_empty() {
         return ActivationStats {
             unique_calls_today: 0,
             total_qsos_today: 0,
@@ -1440,5 +2357,188 @@ mod tests {
         st.remove_from_pileup("W1AW-1");
         assert_eq!(st.pileup.len(), 1);
         assert_eq!(st.pileup[0].call, "W1AW-2");
+    }
+
+    #[test]
+    fn rover_p2p_dupe_check_and_guided_qso_progression_issue_181() {
+        let today = Utc::now().date_naive();
+        let log = vec![QsoLogEntry {
+            call: "K7ROV".into(),
+            utc: Utc::now(),
+            freq_hz: Some(7_046_250.0),
+            submode: "OHF500".into(),
+            my_sig: "POTA".into(),
+            my_sig_info: "US-1234".into(),
+            sig: "POTA".into(),
+            sig_info: "US-5678".into(),
+            ..Default::default()
+        }];
+        // Same park -> dupe; moved to US-9999 -> fresh valid P2P!
+        assert!(is_dupe_qso_with_peer_ref(
+            &log,
+            "K7ROV",
+            "40m",
+            "US-1234",
+            "US-5678",
+            today
+        ));
+        assert!(!is_dupe_qso_with_peer_ref(
+            &log,
+            "K7ROV",
+            "40m",
+            "US-1234",
+            "US-9999",
+            today
+        ));
+
+        // Activator guidance: idle -> CQ, Auto-CQ -> Wait, pileup -> PickStation, done + pileup -> SendTuNext
+        let now = std::time::Instant::now();
+        let act_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Activator,
+            my_ref: "US-1234".into(),
+            ..Default::default()
+        };
+        let mut pota = PotaQsoState::default();
+        let g0 = compute_fast_qso_guidance(&act_cfg, &pota, "", false, 0, 0, now);
+        assert_eq!(g0.next_action, FastQsoNextAction::CallCq);
+        assert_eq!(g0.steps[0].state, QsoStepState::Active);
+
+        let g_acq = compute_fast_qso_guidance(&act_cfg, &pota, "", true, 2, 18, now);
+        assert_eq!(g_acq.next_action, FastQsoNextAction::Wait);
+        assert_eq!(g_acq.steps[0].state, QsoStepState::Waiting);
+
+        // Hunter guidance: 60s standby -> Wait (cooldown active), early CQ unlock -> SendExchange
+        let hun_cfg = PotaQsoConfig {
+            mode: FieldQsoMode::Pota,
+            role: FieldQsoRole::Hunter,
+            ..Default::default()
+        };
+        pota.hunter_standby_peer = "K7POTA".into();
+        pota.hunter_standby_started = Some(now);
+        pota.hunter_standby_until = Some(now + std::time::Duration::from_secs(45));
+        pota.hunter_standby_working_other = Some("N7XYZ".into());
+        let gh_wait = compute_fast_qso_guidance(&hun_cfg, &pota, "K7POTA", false, 0, 0, now);
+        assert_eq!(gh_wait.next_action, FastQsoNextAction::Wait);
+        assert!(gh_wait.hunter_cooldown_sec >= 44);
+        assert!(gh_wait.coach_hint.contains("N7XYZ"));
+
+        // Early unlock on fresh CQ
+        pota.hunter_standby_until = None;
+        pota.hunter_early_unlock_reason = Some("K7POTA called CQ again".into());
+        let gh_unlock = compute_fast_qso_guidance(&hun_cfg, &pota, "K7POTA", false, 0, 0, now);
+        assert_eq!(gh_unlock.next_action, FastQsoNextAction::SendExchange);
+        assert_eq!(gh_unlock.hunter_cooldown_sec, 0);
+        assert!(gh_unlock.coach_hint.contains("called CQ again"));
+
+        // Dupe completion feedback
+        pota.clear_hunter_standby();
+        pota.last_completed_call = "K7POTA".into();
+        pota.last_completed_was_dupe = true;
+        let gh_dupe = compute_fast_qso_guidance(&hun_cfg, &pota, "K7POTA", false, 0, 0, now);
+        assert!(gh_dupe
+            .status_pill
+            .as_ref()
+            .is_some_and(|(txt, st)| txt.contains("Dupe") && *st == QsoStepState::Done));
+
+        // Auto-Log OFF completion must NOT falsely claim "Auto-Logged!"
+        pota.last_completed_was_dupe = false;
+        pota.last_completed_auto_logged = false;
+        let gh_nolog = compute_fast_qso_guidance(&hun_cfg, &pota, "K7POTA", false, 0, 0, now);
+        assert!(gh_nolog
+            .status_pill
+            .as_ref()
+            .is_some_and(|(txt, _)| txt.contains("Log ADIF") && !txt.contains("Auto-Logged")));
+
+        // Casual mode must never leak hidden Hunter role
+        let casual_hidden_hunter = PotaQsoConfig {
+            mode: FieldQsoMode::Casual,
+            role: FieldQsoRole::Hunter,
+            ..Default::default()
+        };
+        assert_eq!(casual_hidden_hunter.effective_role(), FieldQsoRole::Activator);
+        let g_cas = compute_fast_qso_guidance(
+            &casual_hidden_hunter,
+            &PotaQsoState::default(),
+            "",
+            false,
+            0,
+            0,
+            now,
+        );
+        assert_eq!(g_cas.next_action, FastQsoNextAction::CallCq);
+
+        // TUI compact line stays <= 76 chars, never contains mouse-only "Click", and uses full
+        // 76-char budget instead of chopping 50+ char pills at 48 chars (Grok PR #185 Low #2).
+        let (tui_line, _) = g0.tui_compact_line(FieldQsoRole::Activator, true);
+        assert!(tui_line.chars().count() <= 76, "too long: {tui_line}");
+        assert!(!tui_line.to_ascii_lowercase().contains("click"));
+        let long_pill_g = FastQsoGuidance {
+            steps: g0.steps.clone(),
+            next_action: FastQsoNextAction::Wait,
+            coach_hint: String::new(),
+            status_pill: Some((
+                "✓ Copied by K7POTA · Stand by (0:15) · K7POTA working N7XYZ".into(),
+                QsoStepState::Waiting,
+            )),
+            hunter_cooldown_sec: 0,
+            activator_cooldown_sec: 0,
+            preferred_next_call: None,
+        };
+        let (tui_long, _) = long_pill_g.tui_compact_line(FieldQsoRole::Hunter, true);
+        assert!(
+            tui_long.contains("working N7XYZ") && tui_long.chars().count() <= 76,
+            "59-char pill with empty tail must not be truncated at 48 chars: {tui_long}"
+        );
+
+        // Grok PR #185 Medium #2: empty sig_info -> park ref IS a dupe (prevents double-count),
+        // while park A -> park B rover IS a fresh P2P QSO, and POTA activation unique count stays
+        // strictly unique by (call, band, submode).
+        let rover_log = vec![
+            QsoLogEntry {
+                call: "K7ROV".into(),
+                utc: Utc::now(),
+                freq_hz: Some(7_046_250.0),
+                submode: "OHF500".into(),
+                my_sig: "POTA".into(),
+                my_sig_info: "US-1234".into(),
+                sig: String::new(),
+                sig_info: String::new(),
+                ..Default::default()
+            },
+            QsoLogEntry {
+                call: "K7ROV".into(),
+                utc: Utc::now(),
+                freq_hz: Some(7_046_250.0),
+                submode: "OHF500".into(),
+                my_sig: "POTA".into(),
+                my_sig_info: "US-1234".into(),
+                sig: "POTA".into(),
+                sig_info: "US-5678".into(),
+                ..Default::default()
+            },
+            QsoLogEntry {
+                call: "K7ROV".into(),
+                utc: Utc::now(),
+                freq_hz: Some(7_046_250.0),
+                submode: "OHF500".into(),
+                my_sig: "POTA".into(),
+                my_sig_info: "US-1234".into(),
+                sig: "POTA".into(),
+                sig_info: "US-9999".into(),
+                ..Default::default()
+            },
+        ];
+        assert!(
+            is_dupe_qso_with_peer_ref(&rover_log[..1], "K7ROV", "40m", "US-1234", "US-5678", today),
+            "earlier QSO with empty sig_info followed by same call with park ref must be treated as dupe"
+        );
+        assert!(
+            !is_dupe_qso_with_peer_ref(&rover_log[1..2], "K7ROV", "40m", "US-1234", "US-9999", today),
+            "rover moving from US-5678 to US-9999 is a fresh non-dupe P2P QSO"
+        );
+        let stats = compute_activation_stats(&rover_log, &act_cfg, today);
+        assert_eq!(stats.unique_calls_today, 1);
+        assert_eq!(stats.p2p_count, 2);
     }
 }

@@ -122,6 +122,18 @@ pub fn execute_input_line(
         "/quit" | "/q" | "/exit" => CommandOutcome::Quit,
 
         "/connect" | "/c" => {
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let Some(peer_raw) = rest.first() else {
                 return CommandOutcome::Error("Usage: /connect <CALLSIGN> [GEAR] [CARRIER_HZ]".into());
             };
@@ -161,6 +173,18 @@ pub fn execute_input_line(
         }
 
         "/file" => {
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let path_str = line["/file".len()..].trim();
             if path_str.is_empty() {
                 return CommandOutcome::Error("Usage: /file <path-to-file>".into());
@@ -249,6 +273,18 @@ pub fn execute_input_line(
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             let msg_body = line["/cq".len()..].trim();
             let (call, grid, cq_tmpl, gear, pota_cfg) = {
                 let st = ctrl.state.lock().unwrap();
@@ -296,7 +332,19 @@ pub fn execute_input_line(
                     if let Some(err) = missing_callsign_error(ctrl) {
                         return err;
                     }
-                    let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear) = {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
+                    let (call, grid, cq_tmpl, def_int, def_to, stop_reply, gear, field_mode, field_role) = {
                         let st = ctrl.state.lock().unwrap();
                         (
                             st.config.callsign.trim().to_ascii_uppercase(),
@@ -310,6 +358,8 @@ pub fn execute_input_line(
                                 active_slot_hz,
                                 &st.config.initial_gear,
                             ),
+                            st.config.pota_qso.mode,
+                            st.config.pota_qso.effective_role(),
                         )
                     };
                     let start_idx = if matches!(sub.as_deref(), Some("start" | "on")) {
@@ -327,6 +377,24 @@ pub fn execute_input_line(
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(def_to)
                         .clamp(1, 60);
+                    if field_role == ohf_app::FieldQsoRole::Hunter {
+                        return CommandOutcome::Error(
+                            "Switch Role to Activator (/role activator) before starting Auto-CQ.".into(),
+                        );
+                    }
+                    if rest.len() <= start_idx + 2 && field_mode != ohf_app::FieldQsoMode::Casual {
+                        ctrl.start_fast_qso_auto_cq(
+                            active_slot_hz,
+                            interval,
+                            timeout_min,
+                            stop_reply,
+                        );
+                        return CommandOutcome::Notice(format!(
+                            "Field Auto-CQ ({}) started (every {interval}s, timeout {timeout_min}m, slot {:.0} Hz).",
+                            field_mode.label(),
+                            active_slot_hz
+                        ));
+                    }
                     let custom_msg = if rest.len() > start_idx + 2 {
                         rest[start_idx + 2..].join(" ")
                     } else {
@@ -479,6 +547,18 @@ pub fn execute_input_line(
                     ));
                 }
             }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
+            }
             ctrl.propose_qsy(target_hz, fallback_sec, narrow, None, confirmed);
             CommandOutcome::Notice(format!(
                 "Proposing coordinated QSY to {:.4} MHz{}...",
@@ -489,13 +569,15 @@ pub fn execute_input_line(
 
         "/qsy-accept" => {
             let qid = ctrl.state.lock().unwrap().pending_qsy.as_ref().map(|p| p.qid);
-            ctrl.respond_qsy(true, qid);
-            CommandOutcome::Notice("Accepting incoming coordinated QSY...".into())
+            match ctrl.respond_qsy(true, qid) {
+                Ok(()) => CommandOutcome::Notice("Accepting incoming coordinated QSY...".into()),
+                Err(msg) => CommandOutcome::Error(msg),
+            }
         }
 
         "/qsy-decline" => {
             let qid = ctrl.state.lock().unwrap().pending_qsy.as_ref().map(|p| p.qid);
-            ctrl.respond_qsy(false, qid);
+            let _ = ctrl.respond_qsy(false, qid);
             CommandOutcome::Notice("Declining incoming coordinated QSY...".into())
         }
 
@@ -708,6 +790,18 @@ pub fn execute_input_line(
                             }
                         }
                         "start" | "on" => {
+                            if let Some(peer) = ctrl
+                                .state
+                                .lock()
+                                .unwrap()
+                                .pota_qso
+                                .in_flight_peer()
+                                .map(str::to_owned)
+                            {
+                                return CommandOutcome::Error(format!(
+                                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                                ));
+                            }
                             let confirmed = rest
                                 .get(2)
                                 .map(|s| {
@@ -1200,6 +1294,18 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Requested OHFD TX abort & stopped repeat...".into())
                 }
                 "tx" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let (tier, note_start) = match rest.get(1).map(|s| s.to_ascii_uppercase()).as_deref() {
                         Some("OHFD30" | "D30" | "30") => ("OHFD30", 2),
                         Some("OHFD60" | "D60" | "60") => ("OHFD60", 2),
@@ -1625,10 +1731,10 @@ pub fn execute_input_line(
             }
         }
 
-        "/beacon" => {
-            ctrl.send_beacon_now();
-            CommandOutcome::Notice("Beacon TX requested.".into())
-        }
+        "/beacon" => match ctrl.send_beacon_now() {
+            Ok(()) => CommandOutcome::Notice("Beacon TX requested.".into()),
+            Err(msg) => CommandOutcome::Error(msg),
+        },
 
         "/join" => {
             let Some(group) = rest.first() else {
@@ -1680,8 +1786,10 @@ pub fn execute_input_line(
                 return CommandOutcome::Error("Usage: /say <#GROUP> <message>".into());
             }
             let text = rest[1..].join(" ");
-            ctrl.send_talkgroup_chat(group, &text, None, None);
-            CommandOutcome::Notice(format!("Queued roundtable message to {group}."))
+            match ctrl.send_talkgroup_chat(group, &text, None, None) {
+                Ok(()) => CommandOutcome::Notice(format!("Queued roundtable message to {group}.")),
+                Err(msg) => CommandOutcome::Error(msg),
+            }
         }
 
         "/relay" => {
@@ -1696,6 +1804,18 @@ pub fn execute_input_line(
                     CommandOutcome::Notice("Disabling attended 1-hop relay...".into())
                 }
                 "last" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let group = rest.get(1).map(|s| (*s).to_owned());
                     ctrl.relay_last_talkgroup(group);
                     CommandOutcome::Notice("Requesting manual 1-hop relay of last message...".into())
@@ -1771,10 +1891,33 @@ pub fn execute_input_line(
                         return CommandOutcome::Error("Bulletin text after '|' must not be empty.".into());
                     }
                     let title_eff = if title.is_empty() { "bulletin.txt" } else { title.as_str() };
-                    ctrl.send_bulletin(dst, title_eff, body_t.as_bytes().to_vec(), None, true, None);
-                    CommandOutcome::Notice(format!("Queuing bulletin '{title_eff}' to {dst}..."))
+                    match ctrl.send_bulletin(
+                        dst,
+                        title_eff,
+                        body_t.as_bytes().to_vec(),
+                        None,
+                        true,
+                        None,
+                    ) {
+                        Ok(()) => CommandOutcome::Notice(format!(
+                            "Queuing bulletin '{title_eff}' to {dst}..."
+                        )),
+                        Err(msg) => CommandOutcome::Error(msg),
+                    }
                 }
                 "file" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let Some(dst) = rest.get(1) else {
                         return CommandOutcome::Error("Usage: /bulletin file <#GROUP|QST> <path>".into());
                     };
@@ -1786,6 +1929,18 @@ pub fn execute_input_line(
                     CommandOutcome::Notice(format!("Queuing file bulletin '{}' to {dst}...", path_s.trim()))
                 }
                 "req" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let (Some(orig), Some(bid_s)) = (rest.get(1), rest.get(2)) else {
                         return CommandOutcome::Error(
                             "Usage: /bulletin req <ORIG> <BID> [DST]".into(),
@@ -1813,6 +1968,18 @@ pub fn execute_input_line(
                     ))
                 }
                 "fill" => {
+                    if let Some(peer) = ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned)
+                    {
+                        return CommandOutcome::Error(format!(
+                            "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                        ));
+                    }
                     let Some(bid_s) = rest.get(1) else {
                         return CommandOutcome::Error("Usage: /bulletin fill <BID> [DST]".into());
                     };
@@ -1830,10 +1997,10 @@ pub fn execute_input_line(
             }
         }
 
-        "/id" => {
-            ctrl.id_now();
-            CommandOutcome::Notice("CW ID TX requested.".into())
-        }
+        "/id" => match ctrl.id_now() {
+            Ok(()) => CommandOutcome::Notice("CW ID TX requested.".into()),
+            Err(msg) => CommandOutcome::Error(msg),
+        },
 
         "/hold" => {
             let cur = {
@@ -1941,8 +2108,10 @@ pub fn execute_input_line(
                 .and_then(|s| s.parse::<u16>().ok())
                 .unwrap_or(500)
                 .clamp(100, 3000);
-            ctrl.ptt_test(ms);
-            CommandOutcome::Notice(format!("PTT test requested ({ms} ms)."))
+            match ctrl.ptt_test(ms) {
+                Ok(()) => CommandOutcome::Notice(format!("PTT test requested ({ms} ms).")),
+                Err(msg) => CommandOutcome::Error(msg),
+            }
         }
 
         "/cancel" => match rest.first().map(|s| s.to_ascii_lowercase()).as_deref() {
@@ -2122,10 +2291,10 @@ pub fn execute_input_line(
             };
             let mut cfg = ctrl.state.lock().unwrap().config.pota_qso.clone();
             match arg.to_ascii_lowercase().as_str() {
-                "clear" => {
-                    ctrl.clear_active_fast_qso();
-                    return CommandOutcome::Notice("Cleared active Quick-ACK status.".into());
-                }
+                "clear" => match ctrl.clear_active_fast_qso() {
+                    Ok(()) => return CommandOutcome::Notice("Cleared active Quick-ACK status.".into()),
+                    Err(msg) => return CommandOutcome::Error(msg),
+                },
                 "on" | "true" | "1" => cfg.set_effective_quick_ack(true),
                 "off" | "false" | "0" => cfg.set_effective_quick_ack(false),
                 _ => {
@@ -2194,13 +2363,48 @@ pub fn execute_input_line(
             } else {
                 String::new()
             };
-            let qack = ctrl
-                .state
-                .lock()
-                .unwrap()
-                .config
-                .pota_qso
-                .effective_quick_ack();
+            let (qack, hunter_cd, hunter_awaiting_rr73, act_cd, in_flight_peer) = {
+                let st = ctrl.state.lock().unwrap();
+                let now = std::time::Instant::now();
+                let eff_role = st.config.pota_qso.effective_role();
+                let qack_on = st.config.pota_qso.effective_quick_ack();
+                let h_cd = if eff_role == ohf_app::FieldQsoRole::Hunter {
+                    st.pota_qso.hunter_cooldown_remaining_sec(&call, now)
+                } else {
+                    0
+                };
+                let awaiting_rr73 = eff_role == ohf_app::FieldQsoRole::Hunter
+                    && !qack_on
+                    && !st.pota_qso.hunter_awaiting_rr73_for.is_empty()
+                    && ohf_app::same_station_callsign(&st.pota_qso.hunter_awaiting_rr73_for, &call);
+                let a_cd = if eff_role == ohf_app::FieldQsoRole::Activator && !qack_on {
+                    st.pota_qso.activator_cooldown_remaining_sec(now)
+                } else {
+                    0
+                };
+                let in_flight = st.pota_qso.in_flight_peer().map(str::to_owned);
+                (qack_on, h_cd, awaiting_rr73, a_cd, in_flight)
+            };
+            if let Some(peer) = in_flight_peer {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is already in progress — wait or run /cancel."
+                ));
+            }
+            if hunter_awaiting_rr73 {
+                return CommandOutcome::Error(format!(
+                    "{call} already sent their report — press [r] or run /rr73 {call} to confirm and log (or /qack clear to re-call)."
+                ));
+            }
+            if hunter_cd > 0 {
+                return CommandOutcome::Error(format!(
+                    "In {call}'s pileup queue — stand by ({hunter_cd}s remaining, or /qack clear to override)."
+                ));
+            }
+            if act_cd > 0 {
+                return CommandOutcome::Error(format!(
+                    "Waiting for {call}'s RR73 — retry unlocks in {act_cd}s (or /qack clear to override)."
+                ));
+            }
             ctrl.send_fast_qso_turn(&call, "EXCH", &exch, None, None, "", "", "", "", "");
             if qack {
                 CommandOutcome::Notice(format!("Sent Quick-ACK EXCH to {call}."))
@@ -2209,9 +2413,33 @@ pub fn execute_input_line(
             }
         }
 
+        "/dismiss" => {
+            let Some(call_raw) = rest.first() else {
+                return CommandOutcome::Error("Usage: /dismiss <CALL>".into());
+            };
+            let call = call_raw.trim().to_ascii_uppercase();
+            if call.is_empty() {
+                return CommandOutcome::Error("Usage: /dismiss <CALL>".into());
+            }
+            ctrl.dismiss_pota_pileup_call(&call);
+            CommandOutcome::Notice(format!("Dismissed {call} from pileup queue."))
+        }
+
         "/rr73" => {
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
+            }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel."
+                ));
             }
             let call = rest
                 .first()
@@ -2236,6 +2464,18 @@ pub fn execute_input_line(
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
             }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Waiting for {peer}'s ACK — let it finish before /tunext (or run /cancel)."
+                ));
+            }
             let cur = rest
                 .first()
                 .map(|s| s.to_ascii_uppercase())
@@ -2258,6 +2498,18 @@ pub fn execute_input_line(
         "/spot" => {
             if let Some(err) = missing_callsign_error(ctrl) {
                 return err;
+            }
+            if let Some(peer) = ctrl
+                .state
+                .lock()
+                .unwrap()
+                .pota_qso
+                .in_flight_peer()
+                .map(str::to_owned)
+            {
+                return CommandOutcome::Error(format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or run /cancel before self-spotting."
+                ));
             }
             if !rest
                 .first()
@@ -3093,14 +3345,31 @@ mod tests {
             auto_logged: false,
             started_utc: chrono::Utc::now(),
         });
+        // Grok PR #185 Medium: /qack clear must NOT drop an in-flight WaitingAck without canceling it.
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("W1AW") && s.contains("/cancel")
+        ));
+        assert!(
+            ctrl.state.lock().unwrap().pota_qso.active.is_some(),
+            "/qack clear must preserve in-flight WaitingAck until canceled or finished"
+        );
+        assert!(matches!(
+            execute_input_line("/cancel 42", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("42")
+        ));
         assert!(matches!(
             execute_input_line("/qack clear", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("Cleared")
         ));
         assert!(
             ctrl.state.lock().unwrap().pota_qso.active.is_none(),
-            "/qack clear must clear pota_qso.active"
+            "/qack clear must clear terminal/canceled pota_qso.active"
         );
+        assert!(matches!(
+            execute_input_line("/dismiss w1aw", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("Dismissed W1AW")
+        ));
         assert!(matches!(
             execute_input_line("/autolog off", &ctrl, 1150.0),
             CommandOutcome::Notice(s) if s.contains("disabled")
@@ -3186,5 +3455,172 @@ mod tests {
             execute_input_line("/work W1AW", &ctrl, 1500.0),
             CommandOutcome::Notice(s) if s.contains("Sent EXCH to W1AW") && !s.contains("Quick-ACK")
         ));
+
+        // Issue #181 review: Field /autocq refuses Hunter role; /work enforces cooldowns & in-flight guard.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = None;
+            st.config.pota_qso.mode = ohf_app::FieldQsoMode::Pota;
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Hunter;
+            st.pota_qso.hunter_standby_peer = "K7ACT".into();
+            st.pota_qso.hunter_standby_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(40));
+        }
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("Activator")
+        ));
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10 hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("Activator")
+        ));
+        assert!(matches!(
+            execute_input_line("/work K7ACT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("pileup queue")
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Activator;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.pota_qso.clear_hunter_standby();
+            st.pota_qso.activator_cooldown_until =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(15));
+        }
+        assert!(matches!(
+            execute_input_line("/work K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("RR73")
+        ));
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.activator_cooldown_until = None;
+            st.config.pota_qso.quick_ack_enabled = true;
+            st.pota_qso.active = Some(ohf_app::ActiveFastQso {
+                submit_id: 99,
+                peer_call: "K7HUNT".into(),
+                carrier_hz: 1150.0,
+                gear: "N2".into(),
+                stage: "EXCH".into(),
+                tx_seq: Some(77),
+                submit_epoch: 1,
+                ack_requested: true,
+                max_retries: 2,
+                phase: ohf_app::FastQsoAckPhase::WaitingAck {
+                    seq: 77,
+                    attempt: 1,
+                    max_attempts: 3,
+                },
+                rst_sent: "+10".into(),
+                rst_rcvd: String::new(),
+                their_grid: String::new(),
+                their_sig: String::new(),
+                their_sig_info: String::new(),
+                tu_prev_call: None,
+                auto_logged: false,
+                started_utc: Utc::now(),
+            });
+        }
+        assert!(matches!(
+            execute_input_line("/work K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("already in progress")
+        ));
+        // Grok PR #185 High #1 (rounds 1 & 2) & Medium: while K7HUNT is WaitingAck,
+        // /cq, /cq hello, /autocq (Field and custom), /tunext, /rr73, /work <other>, and
+        // /qack clear MUST all refuse rather than abandoning the in-flight Chase wait.
+        assert!(matches!(
+            execute_input_line("/cq", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/cq hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/autocq start 30 10 hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/tunext", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/rr73 K7HUNT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/work K7OTHER", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/spot confirm", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/beacon", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/id", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/ohfd tx OHFD30", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/say #PNWNET hi", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/ptt-test 500", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/bulletin send #PNWNET test | hello", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/qsy-accept", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT") && s.contains("/cancel")
+        ));
+        // /cq MUST still be refused after /qack clear until /cancel aborts the burst!
+        assert!(matches!(
+            execute_input_line("/cq", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("K7HUNT")
+        ));
+        // Canceling seq 77 unlocks /qack clear cleanly.
+        assert!(matches!(
+            execute_input_line("/cancel 77", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("77")
+        ));
+        assert!(matches!(
+            execute_input_line("/qack clear", &ctrl, 1150.0),
+            CommandOutcome::Notice(s) if s.contains("Cleared")
+        ));
+
+        // Grok PR #185 Medium #1: Classic 3-turn Hunter /work refuses while awaiting RR73 and
+        // preserves hunter_awaiting_rr73_for.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.pota_qso.active = None;
+            st.config.pota_qso.role = ohf_app::FieldQsoRole::Hunter;
+            st.config.pota_qso.quick_ack_enabled = false;
+            st.pota_qso.hunter_awaiting_rr73_for = "K7ACT".into();
+        }
+        assert!(matches!(
+            execute_input_line("/work K7ACT", &ctrl, 1150.0),
+            CommandOutcome::Error(s) if s.contains("/rr73")
+        ));
+        assert_eq!(
+            ctrl.state.lock().unwrap().pota_qso.hunter_awaiting_rr73_for,
+            "K7ACT"
+        );
     }
 }

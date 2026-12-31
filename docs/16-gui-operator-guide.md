@@ -236,7 +236,7 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
   - **Opening Received Files:** **Double-click** anywhere on a completed transfer card (or click its **`Open`** button) to open the file in your system default app, or click **`Open Inbox`** at the top right to browse your inbox folder.
 
 ### Tab 2 — `Rapid QSO (4-Slot)` (Zero-Handshake POTA / SOTA / Contest & Beacons)
-Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-beacons without session overhead or FT8's 15-second clock grid:
+Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-beacons without session overhead or FT8's 15-second clock grid. For step-by-step **Activator** and **Hunter** 2-turn Quick-ACK flowcharts, Hunter 60 s queue standby, Field `Auto-CQ`, `TU + Next` pileup tail-ending, and dupe/rover rules, see **[docs/25-pota-sota-rapid-qso-guide.md](25-pota-sota-rapid-qso-guide.md)**.
 
 ![Rapid QSO 4-Slot tab annotated walkthrough](images/gui_02_rapid_qso.png)
 

@@ -619,7 +619,7 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
         ),
         Span::raw(format!(
             " {} Ref:{} Gear:{} ACK:{} Log:{}",
-            pota_cfg.role.label(),
+            pota_cfg.effective_role().label(),
             if pota_cfg.my_ref.is_empty() {
                 "-"
             } else {
@@ -652,33 +652,34 @@ fn render_rapid_qso(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppSta
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let line2 = if let Some(aq) = &st.pota_qso.active {
-        let ack_color = match &aq.phase {
-            ohf_app::FastQsoAckPhase::Acked { .. } => Color::LightGreen,
-            ohf_app::FastQsoAckPhase::NoAck { .. } | ohf_app::FastQsoAckPhase::Failed { .. } => {
-                Color::LightRed
-            }
-            _ => Color::Yellow,
-        };
-        Line::from(vec![
-            Span::raw("Active: "),
-            Span::styled(
-                format!(
-                    "{} {} ({}) {}",
-                    aq.peer_call,
-                    aq.stage,
-                    aq.gear,
-                    aq.phase.short_label()
-                ),
-                Style::default().fg(ack_color).add_modifier(Modifier::BOLD),
-            ),
-        ])
-    } else {
-        Line::from(Span::styled(
-            "Keys: w=Work r=RR73 t=TU+Next g=Gear u=Undo p=Spot(2x)",
-            Style::default().fg(Color::DarkGray),
-        ))
+    let guidance = ohf_app::compute_fast_qso_guidance(
+        pota_cfg,
+        &st.pota_qso,
+        st.pota_qso
+            .active
+            .as_ref()
+            .map(|a| a.peer_call.as_str())
+            .unwrap_or(""),
+        st.auto_cq.active,
+        st.auto_cq.sent_count,
+        st.auto_cq.remaining_next_tx_sec(),
+        std::time::Instant::now(),
+    );
+    let (compact_txt, compact_state) =
+        guidance.tui_compact_line(pota_cfg.effective_role(), pota_cfg.effective_quick_ack());
+    let line2_color = match compact_state {
+        ohf_app::QsoStepState::Done => Color::LightGreen,
+        ohf_app::QsoStepState::Error => Color::LightRed,
+        ohf_app::QsoStepState::Waiting => Color::Yellow,
+        ohf_app::QsoStepState::Active => Color::Cyan,
+        ohf_app::QsoStepState::Upcoming => Color::DarkGray,
     };
+    let line2 = Line::from(Span::styled(
+        compact_txt,
+        Style::default()
+            .fg(line2_color)
+            .add_modifier(Modifier::BOLD),
+    ));
     let strip = Paragraph::new(vec![Line::from(line1_spans), line2]).block(
         Block::default()
             .title(" Field / POTA Fast-QSO ")
@@ -1164,7 +1165,10 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
         psk_warnings.push(warning);
     }
     let tnc_conflict = st.config.tnc_port_conflict_warning();
-    let total_warnings = psk_warnings.len() + usize::from(tnc_conflict.is_some());
+    let pending_restart = st.pending_restart_settings();
+    let total_warnings = psk_warnings.len()
+        + usize::from(tnc_conflict.is_some())
+        + usize::from(!pending_restart.is_empty());
     let bottom_h = if total_warnings == 0 {
         4
     } else {
@@ -1228,7 +1232,13 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
         })
         .collect();
 
-    let dirty_mark = if app.setup_dirty { " *UNSAVED*" } else { "" };
+    let dirty_mark = if !pending_restart.is_empty() {
+        " [RESTART REQUIRED]"
+    } else if app.setup_dirty {
+        " *UNSAVED*"
+    } else {
+        ""
+    };
     let title = format!(
         " Setup & Rig ({}/{total}){dirty_mark} | Enter=Edit/Toggle S=Save&Reconnect R=Probe T=PTT D=Diag U=Update ",
         app.setup_selected + 1
@@ -1305,6 +1315,17 @@ fn render_setup(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState) 
         info_lines.push(Line::from(Span::styled(
             format!("TNC Ports: {w}"),
             Style::default().fg(Color::Yellow),
+        )));
+    }
+    if !pending_restart.is_empty() {
+        info_lines.push(Line::from(Span::styled(
+            format!(
+                "Restart required (press S): {}",
+                pending_restart.join(", ")
+            ),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
         )));
     }
     let info_title = if total_warnings == 0 {
@@ -3301,6 +3322,41 @@ mod tests {
         assert!(
             out.contains("K7HUNT") && out.contains("Waiting ACK"),
             "80x24 strip must show active peer and Waiting ACK status:\n{out}"
+        );
+        assert!(
+            !out.contains("Click "),
+            "TUI Rapid QSO must never show mouse-only 'Click' hints:\n{out}"
+        );
+    }
+
+    #[test]
+    fn tui_setup_shows_restart_required_badge_only_for_startup_settings() {
+        let mut app = seeded_app();
+        app.active_tab = TuiTab::Setup;
+        app.show_rf_deck = false;
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.conn_state = ohf_app::ConnectionState::Connected {
+                host: "127.0.0.1".into(),
+                api_port: 7350,
+                telemetry_port: 7351,
+                managed: true,
+            };
+            st.launched_config = Some(st.config.clone());
+        }
+        let clean = render_to_string(&app, 100, 30);
+        assert!(
+            !clean.contains("RESTART REQUIRED"),
+            "unchanged config must not show RESTART REQUIRED:\n{clean}"
+        );
+        {
+            let mut st = app.ctrl.state.lock().unwrap();
+            st.config.ohfd_directory_enabled = !st.config.ohfd_directory_enabled;
+        }
+        let dirty = render_to_string(&app, 100, 30);
+        assert!(
+            dirty.contains("RESTART REQUIRED") && dirty.contains("OHFD Directory"),
+            "startup-only diff must render RESTART REQUIRED badge and setting name:\n{dirty}"
         );
     }
 }

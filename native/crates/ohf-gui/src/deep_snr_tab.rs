@@ -262,6 +262,7 @@ fn show_deep_snr_tab_contents(
         hop_snap,
         mut hop_cfg,
         has_live_cat,
+        fast_qso_in_flight,
     ) = {
         let st = ctrl.state.lock().unwrap();
         let ls = st.link_status.as_ref();
@@ -321,6 +322,7 @@ fn show_deep_snr_tab_contents(
             st.ohfd_hop.clone(),
             hcfg,
             ls.and_then(|l| l.cat_live).unwrap_or(false),
+            st.pota_qso.in_flight_peer().map(str::to_owned),
         )
     };
     let repeat_active = repeat_snap.active;
@@ -727,27 +729,77 @@ fn show_deep_snr_tab_contents(
                 },
             );
 
-            if ui
-                .add_enabled(
-                    !repeat_active,
-                    egui::Button::selectable(tab.tx_schema == OhfdTxSchema::Beacon, "Beacon"),
-                )
-                .clicked()
-            {
-                tab.tx_schema = OhfdTxSchema::Beacon;
-            }
-            if ui
-                .add_enabled(
-                    !repeat_active,
-                    egui::Button::selectable(
-                        tab.tx_schema == OhfdTxSchema::ShortText,
-                        "Short Text",
-                    ),
-                )
-                .clicked()
-            {
-                tab.tx_schema = OhfdTxSchema::ShortText;
-            }
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Type:").strong());
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(18, 25, 36))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(56, 76, 102)))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(3, 2))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let is_beacon = tab.tx_schema == OhfdTxSchema::Beacon;
+                            let b_btn = egui::Button::new(
+                                RichText::new(if is_beacon { "● Beacon" } else { "○ Beacon" })
+                                    .color(if is_beacon {
+                                        Color32::from_rgb(235, 246, 255)
+                                    } else {
+                                        Color32::from_rgb(148, 165, 185)
+                                    }),
+                            )
+                            .fill(if is_beacon {
+                                Color32::from_rgb(28, 92, 162)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::NONE);
+                            if ui
+                                .add_enabled(!repeat_active, b_btn)
+                                .on_hover_text(
+                                    "Select Schema 0 Beacon payload type (does not transmit)",
+                                )
+                                .on_disabled_hover_text(
+                                    "Stop OHFD Repeat to change payload type.",
+                                )
+                                .clicked()
+                            {
+                                tab.tx_schema = OhfdTxSchema::Beacon;
+                            }
+                            let is_short = tab.tx_schema == OhfdTxSchema::ShortText;
+                            let s_btn = egui::Button::new(
+                                RichText::new(if is_short {
+                                    "● Short Text"
+                                } else {
+                                    "○ Short Text"
+                                })
+                                .color(if is_short {
+                                    Color32::from_rgb(235, 246, 255)
+                                } else {
+                                    Color32::from_rgb(148, 165, 185)
+                                }),
+                            )
+                            .fill(if is_short {
+                                Color32::from_rgb(28, 92, 162)
+                            } else {
+                                Color32::TRANSPARENT
+                            })
+                            .stroke(egui::Stroke::NONE);
+                            if ui
+                                .add_enabled(!repeat_active, s_btn)
+                                .on_hover_text(
+                                    "Select Schema 4 Short Text payload type (does not transmit)",
+                                )
+                                .on_disabled_hover_text(
+                                    "Stop OHFD Repeat to change payload type.",
+                                )
+                                .clicked()
+                            {
+                                tab.tx_schema = OhfdTxSchema::ShortText;
+                            }
+                        });
+                    });
+            });
 
             let hint = match tab.tx_schema {
                 OhfdTxSchema::Beacon => "tag (opt, max 5 chars)",
@@ -797,12 +849,24 @@ fn show_deep_snr_tab_contents(
                 && !tx_active
                 && !repeat_active
                 && !hop_active
+                && fast_qso_in_flight.is_none()
                 && tab.tx_offset_err.is_none();
+            let tx_disabled_tip = fast_qso_in_flight
+                .as_deref()
+                .map(|p| {
+                    format!(
+                        "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX on Tab 2."
+                    )
+                })
+                .unwrap_or_else(|| {
+                    "Connect the modem and stop any active OHFD TX/repeat/hop first.".into()
+                });
             if ui
                 .add_enabled(can_tx, egui::Button::new("Transmit"))
                 .on_hover_text(
                     "Transmit a single asynchronous Deep-SNR frame on the configured sub-band",
                 )
+                .on_disabled_hover_text(tx_disabled_tip)
                 .clicked()
             {
                 let off = {

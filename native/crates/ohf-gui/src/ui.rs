@@ -940,12 +940,33 @@ impl OhfGuiApp {
                         "TX gear is per-direction: each station chooses its own outbound gear from the peer's SNR/EVM reports.",
                     );
 
+                    let hud_fast_qso_in_flight = self
+                        .ctrl
+                        .state
+                        .lock()
+                        .unwrap()
+                        .pota_qso
+                        .in_flight_peer()
+                        .map(str::to_owned);
                     if ui
-                        .small_button(format!("ID {:.0}s", st.id_due_in_sec))
+                        .add_enabled(
+                            hud_fast_qso_in_flight.is_none(),
+                            egui::Button::new(format!("ID {:.0}s", st.id_due_in_sec)).small(),
+                        )
                         .on_hover_text("Transmit FCC § 97.119 station identification now")
+                        .on_disabled_hover_text(
+                            hud_fast_qso_in_flight
+                                .as_deref()
+                                .map(|p| {
+                                    format!(
+                                        "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX first."
+                                    )
+                                })
+                                .unwrap_or_default(),
+                        )
                         .clicked()
                     {
-                        self.ctrl.id_now();
+                        let _ = self.ctrl.id_now();
                     }
 
                     let tx_check_poor = st.tx_check.is_poor_suspected();
@@ -1276,7 +1297,19 @@ impl OhfGuiApp {
     }
 
     fn show_chat_files_tab(&mut self, ui: &mut egui::Ui) {
-        let (heard_calls, link_state, chat_msgs, transfers, active_slot, auto_cq, daemon_connected, link_status_for_chat, narrow_only_now) = {
+        let (
+            heard_calls,
+            link_state,
+            chat_msgs,
+            transfers,
+            active_slot,
+            auto_cq,
+            daemon_connected,
+            link_status_for_chat,
+            narrow_only_now,
+            fast_qso_in_flight,
+            is_hunter_role,
+        ) = {
             let st = self.ctrl.state.lock().unwrap();
             let narrow_only_now = st.effective_narrow_only();
             (
@@ -1289,6 +1322,8 @@ impl OhfGuiApp {
                 matches!(st.conn_state, ConnectionState::Connected { .. }),
                 st.link_status.clone(),
                 narrow_only_now,
+                st.pota_qso.in_flight_peer().map(str::to_owned),
+                st.config.pota_qso.effective_role() == ohf_app::FieldQsoRole::Hunter,
             )
         };
         sync_connect_gear_for_mode(
@@ -1415,7 +1450,20 @@ impl OhfGuiApp {
                     .desired_width(195.0)
                     .hint_text("CQ message..."),
             );
-            if ui.button("Send CQ").clicked() {
+            let chat_qso_lock_tip = fast_qso_in_flight.as_ref().map(|p| {
+                format!(
+                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX on Tab 2."
+                )
+            });
+            if ui
+                .add_enabled(fast_qso_in_flight.is_none(), egui::Button::new("Send CQ"))
+                .on_disabled_hover_text(
+                    chat_qso_lock_tip
+                        .as_deref()
+                        .unwrap_or("Fast-QSO TX is in progress."),
+                )
+                .clicked()
+            {
                 let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
                 self.ctrl.send_dgram(
                     "CQ",
@@ -1442,13 +1490,20 @@ impl OhfGuiApp {
                 }
             } else if ui
                 .add_enabled(
-                    daemon_connected && !is_conn,
+                    daemon_connected && !is_conn && fast_qso_in_flight.is_none() && !is_hunter_role,
                     egui::Button::new("Auto-CQ"),
                 )
                 .on_hover_text(format!(
                     "Periodically transmit CQ every {}s with automatic timeout after {} min",
                     self.auto_cq_interval_sec, self.auto_cq_timeout_min
                 ))
+                .on_disabled_hover_text(if let Some(tip) = &chat_qso_lock_tip {
+                    tip.as_str()
+                } else if is_hunter_role {
+                    "Switch Role to Activator on Tab 2 before starting Auto-CQ."
+                } else {
+                    "Connect the modem and return to IDLE before starting Auto-CQ."
+                })
                 .on_disabled_hover_text(if !daemon_connected {
                     "Start the modem in Setup first"
                 } else {
@@ -2079,10 +2134,9 @@ impl OhfGuiApp {
             manual_freq_hz,
             mut rapid_cq_tmpl,
             mut pota_cfg,
-            pileup,
-            active_fast_qso,
-            last_auto_logged,
+            pota_qso_snap,
             activation_stats,
+            auto_cq,
         ) = {
             let st = self.ctrl.state.lock().unwrap();
             let slots_active = match st.link_status.as_ref() {
@@ -2109,11 +2163,51 @@ impl OhfGuiApp {
                 st.config.manual_freq_hz,
                 st.config.rapid_qso_cq.clone(),
                 st.config.pota_qso.clone(),
-                st.pota_qso.pileup.iter().cloned().collect::<Vec<_>>(),
-                st.pota_qso.active.clone(),
-                st.pota_qso.last_auto_logged.clone(),
+                st.pota_qso.clone(),
                 stats,
+                st.auto_cq.clone(),
             )
+        };
+        let pileup: Vec<_> = pota_qso_snap.pileup.iter().cloned().collect();
+        let active_fast_qso = pota_qso_snap.active.clone();
+        let last_auto_logged = pota_qso_snap.last_auto_logged.clone();
+
+        // Keep `R:` (`RST_RCVD`) populated from the active Fast-QSO exchange/SACK so manual
+        // `Log ADIF` clicks never drop received signal reports (Issue #181).
+        if let Some(aq) = &active_fast_qso {
+            if !self.qso_call.trim().is_empty()
+                && ohf_app::same_station_callsign(&aq.peer_call, &self.qso_call)
+                && self.qso_rst_rcvd.trim().is_empty()
+                && !aq.rst_rcvd.trim().is_empty()
+            {
+                self.qso_rst_rcvd = aq.rst_rcvd.clone();
+            }
+        }
+
+        let guidance = ohf_app::compute_fast_qso_guidance(
+            &pota_cfg,
+            &pota_qso_snap,
+            &self.qso_call,
+            auto_cq.active,
+            auto_cq.sent_count,
+            auto_cq.remaining_next_tx_sec(),
+            std::time::Instant::now(),
+        );
+        if guidance.hunter_cooldown_sec > 0
+            || guidance.activator_cooldown_sec > 0
+            || auto_cq.active
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        }
+
+        let in_flight_peer = pota_qso_snap.in_flight_peer().map(str::to_owned);
+        let any_tx_in_flight = in_flight_peer.is_some();
+        let in_flight_tip = match &in_flight_peer {
+            Some(p) => format!(
+                "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or click Cancel TX."
+            ),
+            None => "Fast-QSO transmission is in progress.".into(),
         };
 
         // Field / POTA / SOTA Fast-QSO Mode Strip
@@ -2234,9 +2328,13 @@ impl OhfGuiApp {
                 }
             }
             if pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
-                let spot_armed = self
-                    .pota_spot_confirm_until
-                    .is_some_and(|t| std::time::Instant::now() <= t);
+                if any_tx_in_flight {
+                    self.pota_spot_confirm_until = None;
+                }
+                let spot_armed = !any_tx_in_flight
+                    && self
+                        .pota_spot_confirm_until
+                        .is_some_and(|t| std::time::Instant::now() <= t);
                 if !spot_armed {
                     self.pota_spot_confirm_until = None;
                 }
@@ -2251,10 +2349,11 @@ impl OhfGuiApp {
                     egui::Button::new("Spot (OHFD30)")
                 };
                 if ui
-                    .add(spot_btn)
+                    .add_enabled(!any_tx_in_flight, spot_btn)
                     .on_hover_text(
                         "2-click confirmed OHFD30 Schema 5 Self-Spot (28s burst in 2500–2700 Hz sub-band with your RF frequency & park ref)",
                     )
+                    .on_disabled_hover_text(&in_flight_tip)
                     .clicked()
                 {
                     if spot_armed {
@@ -2302,35 +2401,50 @@ impl OhfGuiApp {
                 self.ctrl.state.lock().unwrap().active_slot_hz = USB_CARRIER_HZ;
             }
             ui.separator();
-            if ui.button("Send Micro-Beacon").clicked() {
-                self.ctrl.send_beacon_now();
+            if ui
+                .add_enabled(!any_tx_in_flight, egui::Button::new("Send Micro-Beacon"))
+                .on_hover_text("Transmit a short micro-beacon on the active slot")
+                .on_disabled_hover_text(&in_flight_tip)
+                .clicked()
+            {
+                let _ = self.ctrl.send_beacon_now();
             }
-            if let Some(aq) = &active_fast_qso {
+            if let Some((pill_text, pill_state)) = &guidance.status_pill {
                 ui.separator();
-                let (bg, fg) = match &aq.phase {
-                    ohf_app::FastQsoAckPhase::Acked { .. } => {
+                let (bg, fg) = match pill_state {
+                    ohf_app::QsoStepState::Done => {
                         (Color32::from_rgb(20, 96, 56), Color32::from_rgb(180, 255, 205))
                     }
-                    ohf_app::FastQsoAckPhase::NoAck { .. }
-                    | ohf_app::FastQsoAckPhase::Failed { .. } => {
+                    ohf_app::QsoStepState::Error => {
                         (Color32::from_rgb(122, 34, 34), Color32::from_rgb(255, 200, 200))
                     }
-                    ohf_app::FastQsoAckPhase::WaitingAck { .. }
-                    | ohf_app::FastQsoAckPhase::Transmitting { .. }
-                    | ohf_app::FastQsoAckPhase::Queued { .. }
-                    | ohf_app::FastQsoAckPhase::Submitting => {
+                    ohf_app::QsoStepState::Waiting => {
                         (Color32::from_rgb(112, 74, 18), Color32::from_rgb(255, 230, 155))
                     }
-                    ohf_app::FastQsoAckPhase::Idle => {
+                    ohf_app::QsoStepState::Active => {
+                        (Color32::from_rgb(22, 72, 128), Color32::from_rgb(195, 230, 255))
+                    }
+                    ohf_app::QsoStepState::Upcoming => {
                         (Color32::from_rgb(38, 48, 62), Color32::from_rgb(190, 205, 220))
                     }
                 };
-                pill(
-                    ui,
-                    &format!("{} {} ({}) {}", aq.peer_call, aq.stage, aq.gear, aq.phase.short_label()),
-                    bg,
-                    fg,
-                );
+                pill(ui, pill_text, bg, fg);
+                if let Some(a) = active_fast_qso.as_ref().filter(|a| a.phase.is_in_flight()) {
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel TX").color(Color32::from_rgb(255, 205, 205)),
+                    )
+                    .small()
+                    .fill(Color32::from_rgb(122, 34, 34));
+                    if ui
+                        .add(cancel_btn)
+                        .on_hover_text(
+                            "Cancel this in-flight Fast-QSO burst / Chase RV3 retry in the modem",
+                        )
+                        .clicked()
+                    {
+                        self.ctrl.cancel_pending_tx(a.tx_seq, Some("DGRAM".into()));
+                    }
+                }
             }
         });
         if !slots_active {
@@ -2351,6 +2465,92 @@ impl OhfGuiApp {
                     self.ctrl.set_narrow_slots_live(true);
                 }
             });
+        }
+
+        // Guided 4-Step QSO Progression Strip (Issue #181): dims completed steps, highlights the
+        // single active/next step, and shows a plain-English coach hint underneath.
+        if pota_cfg.mode != ohf_app::FieldQsoMode::Casual
+            || active_fast_qso.is_some()
+            || !pileup.is_empty()
+        {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(16, 22, 32))
+                .stroke(egui::Stroke::new(1.0, Color32::from_rgb(42, 58, 80)))
+                .corner_radius(6.0)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("QSO Progress:")
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::from_rgb(145, 170, 198)),
+                        );
+                        for step in &guidance.steps {
+                            let (prefix, bg, stroke_c, title_c, sub_c) = match step.state {
+                                ohf_app::QsoStepState::Done => (
+                                    "✓ ",
+                                    Color32::from_rgb(18, 28, 36),
+                                    Color32::from_rgb(38, 64, 54),
+                                    Color32::from_rgb(125, 185, 148),
+                                    Color32::from_rgb(95, 115, 130),
+                                ),
+                                ohf_app::QsoStepState::Active => (
+                                    "▶ ",
+                                    Color32::from_rgb(20, 56, 98),
+                                    Color32::from_rgb(76, 168, 255),
+                                    Color32::from_rgb(230, 244, 255),
+                                    Color32::from_rgb(175, 212, 245),
+                                ),
+                                ohf_app::QsoStepState::Waiting => (
+                                    "● ",
+                                    Color32::from_rgb(64, 46, 16),
+                                    Color32::from_rgb(232, 174, 62),
+                                    Color32::from_rgb(255, 234, 175),
+                                    Color32::from_rgb(218, 190, 128),
+                                ),
+                                ohf_app::QsoStepState::Error => (
+                                    "! ",
+                                    Color32::from_rgb(74, 24, 24),
+                                    Color32::from_rgb(235, 96, 96),
+                                    Color32::from_rgb(255, 212, 212),
+                                    Color32::from_rgb(228, 162, 162),
+                                ),
+                                ohf_app::QsoStepState::Upcoming => (
+                                    "",
+                                    Color32::from_rgb(18, 24, 34),
+                                    Color32::from_rgb(36, 46, 62),
+                                    Color32::from_rgb(112, 128, 148),
+                                    Color32::from_rgb(84, 98, 116),
+                                ),
+                            };
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .stroke(egui::Stroke::new(1.0, stroke_c))
+                                .corner_radius(5.0)
+                                .inner_margin(egui::Margin::symmetric(7, 3))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{prefix}{}", step.title))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(title_c),
+                                        );
+                                        ui.label(
+                                            RichText::new(&step.subtitle).size(10.0).color(sub_c),
+                                        );
+                                    });
+                                });
+                        }
+                    });
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(&guidance.coach_hint)
+                            .size(11.5)
+                            .color(Color32::from_rgb(208, 224, 242)),
+                    );
+                });
         }
 
         ui.separator();
@@ -2411,9 +2611,11 @@ impl OhfGuiApp {
                     .hint_text("+10"),
             );
             if ui
-                .button("Clear")
-                .on_hover_text("Clear Work, Grid, Ref, S, R fields and dismiss the active Quick-ACK status pill")
+                .add_enabled(!any_tx_in_flight, egui::Button::new("Clear"))
+                .on_hover_text("Clear Work, Grid, Ref, S, R fields, cooldowns, and completed pills")
+                .on_disabled_hover_text(&in_flight_tip)
                 .clicked()
+                && self.ctrl.clear_active_fast_qso().is_ok()
             {
                 self.qso_call.clear();
                 self.qso_grid.clear();
@@ -2421,27 +2623,233 @@ impl OhfGuiApp {
                 self.qso_their_sig_info.clear();
                 self.qso_rst_sent.clear();
                 self.qso_rst_rcvd.clear();
-                self.ctrl.clear_active_fast_qso();
             }
 
-            let cq_preview = ohf_app::format_field_cq_text(&pota_cfg, &rapid_cq_tmpl, &mycall, &mygrid);
-            if ui
-                .button("CQ")
-                .on_hover_text(format!("Transmit CQ @{active_slot:.0} Hz: {cq_preview}"))
-                .clicked()
-            {
-                self.ctrl.send_fast_qso_cq(Some(active_slot));
+            let primary_fill = Color32::from_rgb(26, 98, 178);
+            let primary_text = Color32::from_rgb(240, 248, 255);
+            let dimmed_text = Color32::from_rgb(138, 152, 170);
+            let qack_on = pota_cfg.effective_quick_ack();
+            let is_hunter = pota_cfg.effective_role() == ohf_app::FieldQsoRole::Hunter;
+
+            // CQ + Field-Aware Auto-CQ (Activator / Casual); always show Stop Auto-CQ if active
+            if !is_hunter {
+                let cq_preview =
+                    ohf_app::format_field_cq_text(&pota_cfg, &rapid_cq_tmpl, &mycall, &mygrid);
+                let cq_is_next = guidance.next_action == ohf_app::FastQsoNextAction::CallCq
+                    && !any_tx_in_flight;
+                let cq_done = guidance.steps[0].state == ohf_app::QsoStepState::Done
+                    && !cq_is_next;
+                let cq_btn = if cq_is_next {
+                    egui::Button::new(RichText::new("Next → CQ").strong().color(primary_text))
+                        .fill(primary_fill)
+                } else if cq_done {
+                    egui::Button::new(RichText::new("✓ CQ").color(dimmed_text))
+                } else {
+                    egui::Button::new("CQ")
+                };
+                if ui
+                    .add_enabled(!any_tx_in_flight, cq_btn)
+                    .on_hover_text(format!("Transmit CQ @{active_slot:.0} Hz: {cq_preview}"))
+                    .on_disabled_hover_text(&in_flight_tip)
+                    .clicked()
+                {
+                    self.qso_call.clear();
+                    self.qso_grid.clear();
+                    self.qso_their_sig.clear();
+                    self.qso_their_sig_info.clear();
+                    self.qso_rst_sent.clear();
+                    self.qso_rst_rcvd.clear();
+                    self.ctrl.send_fast_qso_cq(Some(active_slot));
+                }
+
+                // Field-aware Auto-CQ right next to CQ (Issue #181)
+                if !auto_cq.active {
+                    let acq_btn = egui::Button::new("Auto-CQ");
+                    if ui
+                        .add_enabled(!any_tx_in_flight, acq_btn)
+                        .on_hover_text(format!(
+                            "Start periodic Field CQ every {}s on @{active_slot:.0} Hz (auto-stops on reply or in {}m)",
+                            self.auto_cq_interval_sec, self.auto_cq_timeout_min
+                        ))
+                        .on_disabled_hover_text(&in_flight_tip)
+                        .clicked()
+                    {
+                        self.qso_call.clear();
+                        self.qso_grid.clear();
+                        self.qso_their_sig.clear();
+                        self.qso_their_sig_info.clear();
+                        self.qso_rst_sent.clear();
+                        self.qso_rst_rcvd.clear();
+                        self.ctrl.start_fast_qso_auto_cq(
+                            active_slot,
+                            self.auto_cq_interval_sec,
+                            self.auto_cq_timeout_min,
+                            self.auto_cq_stop_on_reply,
+                        );
+                    }
+                }
             }
-            let exch_label = if pota_cfg.effective_quick_ack() {
-                "EXCH (ACK)"
+            if auto_cq.active {
+                let next_s = auto_cq.remaining_next_tx_sec();
+                let stop_btn = egui::Button::new(
+                    RichText::new(format!("Stop Auto-CQ (#{} · {next_s}s)", auto_cq.sent_count))
+                        .strong()
+                        .color(Color32::from_rgb(255, 224, 176)),
+                )
+                .fill(Color32::from_rgb(138, 62, 18));
+                if ui
+                    .add(stop_btn)
+                    .on_hover_text("Stop periodic Field Auto-CQ immediately")
+                    .clicked()
+                {
+                    self.ctrl.stop_auto_cq("Stopped from Rapid QSO");
+                }
+            }
+            if !is_hunter {
+                let acq_lbl = format!(
+                    "{}s/{}m",
+                    self.auto_cq_interval_sec, self.auto_cq_timeout_min
+                );
+                ui.menu_button(RichText::new(acq_lbl).size(11.0), |ui| {
+                    ui.label(RichText::new("Rapid QSO Auto-CQ").strong());
+                    ui.horizontal(|ui| {
+                        ui.label("Interval (s):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.auto_cq_interval_sec)
+                                .range(15..=600)
+                                .speed(5),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        for s in [30u32, 45, 60, 90] {
+                            if ui
+                                .selectable_label(self.auto_cq_interval_sec == s, format!("{s}s"))
+                                .clicked()
+                            {
+                                self.auto_cq_interval_sec = s;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Auto-stop (m):");
+                        ui.add(
+                            egui::DragValue::new(&mut self.auto_cq_timeout_min)
+                                .range(1..=60)
+                                .speed(1),
+                        );
+                    });
+                    ui.checkbox(
+                        &mut self.auto_cq_stop_on_reply,
+                        "Stop automatically on reply",
+                    );
+                });
+            }
+
+            // Primary Exchange / Call button with dynamic Next-Step emphasis & cooldown lock
+            let hunter_cooling = is_hunter && guidance.hunter_cooldown_sec > 0;
+            let hunter_awaiting_rr73 = is_hunter
+                && !qack_on
+                && !pota_qso_snap.hunter_awaiting_rr73_for.is_empty()
+                && ohf_app::same_station_callsign(
+                    &pota_qso_snap.hunter_awaiting_rr73_for,
+                    &self.qso_call,
+                );
+            let act_cooling = !is_hunter && !qack_on && guidance.activator_cooldown_sec > 0;
+            let exch_enabled = !self.qso_call.trim().is_empty()
+                && !any_tx_in_flight
+                && !hunter_cooling
+                && !hunter_awaiting_rr73
+                && !act_cooling;
+            let exch_is_next =
+                guidance.next_action == ohf_app::FastQsoNextAction::SendExchange && exch_enabled;
+            let exch_done = if is_hunter {
+                guidance.steps[1].state == ohf_app::QsoStepState::Done && !exch_is_next
             } else {
-                "Reply"
+                guidance.steps[2].state == ohf_app::QsoStepState::Done && !exch_is_next
+            };
+            let hunter_recall_for_target = is_hunter
+                && !self.qso_call.trim().is_empty()
+                && ((guidance.hunter_cooldown_sec == 0
+                    && !pota_qso_snap.hunter_standby_peer.is_empty()
+                    && ohf_app::same_station_callsign(
+                        &pota_qso_snap.hunter_standby_peer,
+                        &self.qso_call,
+                    ))
+                    || active_fast_qso.as_ref().is_some_and(|a| {
+                        ohf_app::same_station_callsign(&a.peer_call, &self.qso_call)
+                            && matches!(
+                                a.phase,
+                                ohf_app::FastQsoAckPhase::NoAck { .. }
+                                    | ohf_app::FastQsoAckPhase::Failed { .. }
+                            )
+                    }));
+            let exch_base_label = if is_hunter {
+                if hunter_cooling {
+                    format!("In Queue — Wait {}s", guidance.hunter_cooldown_sec)
+                } else if hunter_recall_for_target {
+                    if qack_on {
+                        "Re-Call (EXCH + ACK)".into()
+                    } else {
+                        "Re-Call (EXCH)".into()
+                    }
+                } else if qack_on {
+                    "Call (EXCH + ACK)".into()
+                } else {
+                    "Call (EXCH)".into()
+                }
+            } else if act_cooling {
+                format!("Wait {}s", guidance.activator_cooldown_sec)
+            } else if qack_on {
+                "EXCH + 73 (ACK)".into()
+            } else if pota_cfg.mode == ohf_app::FieldQsoMode::Casual {
+                "Reply".into()
+            } else {
+                "EXCH".into()
+            };
+            let exch_btn = if exch_is_next {
+                egui::Button::new(
+                    RichText::new(format!("Next → {exch_base_label}"))
+                        .strong()
+                        .color(primary_text),
+                )
+                .fill(primary_fill)
+            } else if exch_done {
+                egui::Button::new(RichText::new(format!("✓ {exch_base_label}")).color(dimmed_text))
+            } else {
+                egui::Button::new(exch_base_label)
+            };
+            let exch_disabled_tip = if hunter_awaiting_rr73 {
+                format!(
+                    "{} already sent their report — click Next → RR73 to confirm and log (or Clear to start over).",
+                    self.qso_call.trim()
+                )
+            } else if hunter_cooling {
+                format!(
+                    "Copied by {} — stand by in their pileup queue (re-call unlocks in {}s or immediately if they call CQ again).",
+                    self.qso_call.trim(),
+                    guidance.hunter_cooldown_sec
+                )
+            } else if act_cooling {
+                format!(
+                    "Waiting for {}'s reply (retry unlocks in {}s or immediately on RX).",
+                    self.qso_call.trim(),
+                    guidance.activator_cooldown_sec
+                )
+            } else if any_tx_in_flight {
+                in_flight_tip.clone()
+            } else {
+                "Select a station from the list or type a callsign in Work: first.".into()
             };
             if ui
-                .add_enabled(!self.qso_call.trim().is_empty(), egui::Button::new(exch_label))
-                .on_hover_text(
-                    "Send 2-turn Fast-QSO exchange on the caller's narrow slot (auto gear + Quick-ACK + Chase RV3)",
-                )
+                .add_enabled(exch_enabled, exch_btn)
+                .on_hover_text(if is_hunter {
+                    "Send Turn-1 exchange (your report, grid & park ref) on the Activator's slot"
+                } else if qack_on {
+                    "Send 2-turn EXCH + 73 with Quick-ACK + Chase RV3 (Hunter's auto-SACK completes & logs the QSO)"
+                } else {
+                    "Send exchange on the caller's slot"
+                })
+                .on_disabled_hover_text(exch_disabled_tip)
                 .clicked()
             {
                 let ref_trimmed = self.qso_their_sig_info.trim();
@@ -2465,9 +2873,84 @@ impl OhfGuiApp {
                     &self.qso_rst_rcvd,
                 );
             }
+
+            // TU + Next (Activator pileup tail-ending)
+            if !is_hunter {
+                let tunext_enabled = next_pileup_exists && !any_tx_in_flight;
+                let tunext_is_next =
+                    guidance.next_action == ohf_app::FastQsoNextAction::SendTuNext && tunext_enabled;
+                let tunext_label = match &guidance.preferred_next_call {
+                    Some(nc) if next_pileup_exists => format!("TU + Next ({nc})"),
+                    _ => "TU + Next".into(),
+                };
+                let tunext_btn = if tunext_is_next {
+                    egui::Button::new(
+                        RichText::new(format!("Next → {tunext_label}"))
+                            .strong()
+                            .color(primary_text),
+                    )
+                    .fill(primary_fill)
+                } else {
+                    egui::Button::new(tunext_label)
+                };
+                let tunext_disabled_tip = if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Needs another waiting station (distinct from your current target) in the Narrow Pileup Queue to tail-end (use CQ when pileup is empty)."
+                };
+                if ui
+                    .add_enabled(tunext_enabled, tunext_btn)
+                    .on_hover_text(
+                        "Tail-end TUNEXT: thank the current station and send exchange to the next non-dupe caller in 1 burst",
+                    )
+                    .on_disabled_hover_text(tunext_disabled_tip)
+                    .clicked()
+                {
+                    if let Some(next_call) = self.ctrl.send_fast_qso_tu_next(&tu_target_call) {
+                        if let Some(next_item) = pileup.iter().find(|p| p.call == next_call) {
+                            self.qso_call = next_item.call.clone();
+                            self.qso_grid = next_item.grid.clone();
+                            self.qso_their_sig = next_item.sig.clone();
+                            self.qso_their_sig_info = next_item.sig_info.clone();
+                            self.qso_rst_sent = format!("{:+.0}", next_item.snr_db);
+                            self.qso_rst_rcvd = next_item
+                                .their_snr_db
+                                .map(|s| format!("{s:+}"))
+                                .unwrap_or_default();
+                        }
+                    }
+                }
+            }
+
+            // RR73 (primary ONLY in classic 3-turn Hunter mode; visually subdued optional courtesy in Quick-ACK mode)
+            let rr73_enabled = !self.qso_call.trim().is_empty() && !any_tx_in_flight;
+            let rr73_is_next =
+                guidance.next_action == ohf_app::FastQsoNextAction::SendRr73 && rr73_enabled;
+            let rr73_lbl = if qack_on { "RR73 (opt)" } else { "RR73" };
+            let rr73_btn = if rr73_is_next {
+                egui::Button::new(
+                    RichText::new(format!("Next → {rr73_lbl}"))
+                        .strong()
+                        .color(primary_text),
+                )
+                .fill(primary_fill)
+            } else if qack_on {
+                egui::Button::new(RichText::new(rr73_lbl).color(dimmed_text))
+            } else {
+                egui::Button::new(rr73_lbl)
+            };
             if ui
-                .add_enabled(!self.qso_call.trim().is_empty(), egui::Button::new("RR73"))
-                .on_hover_text("Send final TU / RR73 burst (with Quick-ACK if enabled)")
+                .add_enabled(rr73_enabled, rr73_btn)
+                .on_hover_text(if qack_on {
+                    "Optional courtesy RR73 (not required when Quick-ACK is ON — automatic L2 SACK already confirms the QSO)"
+                } else {
+                    "Send final RR73 / TU confirmation and log the QSO"
+                })
+                .on_disabled_hover_text(if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Select a station from the list or type a callsign in Work: first."
+                })
                 .clicked()
             {
                 let ref_trimmed = self.qso_their_sig_info.trim();
@@ -2491,29 +2974,14 @@ impl OhfGuiApp {
                     &self.qso_rst_rcvd,
                 );
             }
+            let log_btn = if pota_cfg.auto_log_on_ack && pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
+                egui::Button::new(RichText::new("Log ADIF").color(dimmed_text))
+            } else {
+                egui::Button::new("Log ADIF")
+            };
             if ui
-                .add_enabled(next_pileup_exists, egui::Button::new("TU + Next"))
-                .on_hover_text(
-                    "Tail-end TUNEXT: thank the current station and send exchange to the next caller in the pileup queue in 1 burst",
-                )
-                .clicked()
-            {
-                if let Some(next_call) = self.ctrl.send_fast_qso_tu_next(&tu_target_call) {
-                    if let Some(next_item) = pileup.iter().find(|p| p.call == next_call) {
-                        self.qso_call = next_item.call.clone();
-                        self.qso_grid = next_item.grid.clone();
-                        self.qso_their_sig = next_item.sig.clone();
-                        self.qso_their_sig_info = next_item.sig_info.clone();
-                        self.qso_rst_sent = format!("{:+.0}", next_item.snr_db);
-                        self.qso_rst_rcvd = next_item
-                            .their_snr_db
-                            .map(|s| format!("{s:+}"))
-                            .unwrap_or_default();
-                    }
-                }
-            }
-            if ui
-                .add_enabled(!self.qso_call.trim().is_empty(), egui::Button::new("Log ADIF"))
+                .add_enabled(!self.qso_call.trim().is_empty(), log_btn)
+                .on_hover_text("Manually append a QSO record to ADIF (Auto-Log already records confirmed QSOs)")
                 .clicked()
             {
                 let ref_trimmed = self.qso_their_sig_info.trim().to_ascii_uppercase();
@@ -2577,7 +3045,19 @@ impl OhfGuiApp {
                     .desired_width(240.0)
                     .hint_text("Free-text QSO exchange on active slot..."),
             );
-            if ui.button("Send QSO Burst").clicked() && !self.qso_custom_msg.trim().is_empty() {
+            if ui
+                .add_enabled(
+                    !any_tx_in_flight && !self.qso_custom_msg.trim().is_empty(),
+                    egui::Button::new("Send QSO Burst"),
+                )
+                .on_hover_text("Transmit free-text QSO burst on the active slot")
+                .on_disabled_hover_text(if any_tx_in_flight {
+                    in_flight_tip.as_str()
+                } else {
+                    "Enter a free-text QSO message first."
+                })
+                .clicked()
+            {
                 let dst = if self.qso_call.trim().is_empty() {
                     "CQ"
                 } else {
@@ -2620,7 +3100,9 @@ impl OhfGuiApp {
                         |ui| {
                             if !pileup.is_empty() || pota_cfg.mode != ohf_app::FieldQsoMode::Casual {
                                 ui.horizontal(|ui| {
-                                    let q_lbl = if pota_cfg.role == ohf_app::FieldQsoRole::Activator {
+                                    let q_lbl = if pota_cfg.effective_role()
+                                        == ohf_app::FieldQsoRole::Activator
+                                    {
                                         format!("Narrow Pileup Queue ({})", pileup.len())
                                     } else {
                                         format!("Heard Activators / Replies ({})", pileup.len())
@@ -2680,8 +3162,26 @@ impl OhfGuiApp {
                                                                     .their_snr_db
                                                                     .map(|s| format!("{s:+}"))
                                                                     .unwrap_or_default();
-                                                                self.ctrl.state.lock().unwrap().active_slot_hz =
-                                                                    pe.carrier_hz;
+                                                                let mut st = self.ctrl.state.lock().unwrap();
+                                                                st.active_slot_hz = pe.carrier_hz;
+                                                                if !pe.is_dupe
+                                                                    && ohf_app::same_station_callsign(
+                                                                        &st.pota_qso.last_completed_call,
+                                                                        &pe.call,
+                                                                    )
+                                                                {
+                                                                    st.pota_qso.clear_completed();
+                                                                    if st.pota_qso.active.as_ref().is_some_and(|a| {
+                                                                        ohf_app::same_station_callsign(&a.peer_call, &pe.call)
+                                                                            && matches!(
+                                                                                a.phase,
+                                                                                ohf_app::FastQsoAckPhase::Idle
+                                                                                    | ohf_app::FastQsoAckPhase::Acked { .. }
+                                                                            )
+                                                                    }) {
+                                                                        st.pota_qso.active = None;
+                                                                    }
+                                                                }
                                                             }
                                                             if pe.is_dupe {
                                                                 pill(
@@ -2699,31 +3199,106 @@ impl OhfGuiApp {
                                                         } else {
                                                             pe.sig_info.as_str()
                                                         });
-                                                        if ui.small_button("Work").clicked() {
-                                                            self.qso_call = pe.call.clone();
-                                                            self.qso_grid = pe.grid.clone();
-                                                            self.qso_their_sig = pe.sig.clone();
-                                                            self.qso_their_sig_info = pe.sig_info.clone();
-                                                            self.qso_rst_sent = format!("{:+.0}", pe.snr_db);
-                                                            self.qso_rst_rcvd = pe
-                                                                .their_snr_db
-                                                                .map(|s| format!("{s:+}"))
-                                                                .unwrap_or_default();
-                                                            self.ctrl.send_fast_qso_turn(
-                                                                &pe.call,
-                                                                "EXCH",
-                                                                "",
-                                                                None,
-                                                                Some(pe.carrier_hz),
-                                                                &pe.grid,
-                                                                &pe.sig,
-                                                                &pe.sig_info,
-                                                                &format!("{:+.0}", pe.snr_db),
-                                                                &pe.their_snr_db
+                                                        let is_preferred_pick = guidance.next_action
+                                                            == ohf_app::FastQsoNextAction::PickStation
+                                                            && guidance
+                                                                .preferred_next_call
+                                                                .as_deref()
+                                                                .is_some_and(|c| {
+                                                                    ohf_app::same_station_callsign(
+                                                                        c,
+                                                                        &pe.call,
+                                                                    )
+                                                                });
+                                                        let pick_lbl = if pota_cfg.effective_role()
+                                                            == ohf_app::FieldQsoRole::Hunter
+                                                        {
+                                                            "Select"
+                                                        } else {
+                                                            "Work"
+                                                        };
+                                                        ui.horizontal(|ui| {
+                                                            let pick_btn = if is_preferred_pick {
+                                                                egui::Button::new(
+                                                                    RichText::new(pick_lbl)
+                                                                        .strong()
+                                                                        .color(Color32::from_rgb(
+                                                                            240, 248, 255,
+                                                                        )),
+                                                                )
+                                                                .small()
+                                                                .fill(Color32::from_rgb(
+                                                                    26, 98, 178,
+                                                                ))
+                                                            } else {
+                                                                egui::Button::new(pick_lbl).small()
+                                                            };
+                                                            if ui
+                                                                .add(pick_btn)
+                                                                .on_hover_text(
+                                                                    "Load station into Work / Grid / Ref / S / R and snap slot (does not transmit yet)",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.qso_call = pe.call.clone();
+                                                                self.qso_grid = pe.grid.clone();
+                                                                self.qso_their_sig = pe.sig.clone();
+                                                                self.qso_their_sig_info =
+                                                                    pe.sig_info.clone();
+                                                                self.qso_rst_sent =
+                                                                    format!("{:+.0}", pe.snr_db);
+                                                                self.qso_rst_rcvd = pe
+                                                                    .their_snr_db
                                                                     .map(|s| format!("{s:+}"))
-                                                                    .unwrap_or_default(),
-                                                            );
-                                                        }
+                                                                    .unwrap_or_default();
+                                                                let mut st = self
+                                                                    .ctrl
+                                                                    .state
+                                                                    .lock()
+                                                                    .unwrap();
+                                                                st.active_slot_hz = pe.carrier_hz;
+                                                                if !pe.is_dupe
+                                                                    && ohf_app::same_station_callsign(
+                                                                        &st.pota_qso.last_completed_call,
+                                                                        &pe.call,
+                                                                    )
+                                                                {
+                                                                    st.pota_qso.clear_completed();
+                                                                    if st.pota_qso.active.as_ref().is_some_and(|a| {
+                                                                        ohf_app::same_station_callsign(&a.peer_call, &pe.call)
+                                                                            && matches!(
+                                                                                a.phase,
+                                                                                ohf_app::FastQsoAckPhase::Idle
+                                                                                    | ohf_app::FastQsoAckPhase::Acked { .. }
+                                                                            )
+                                                                    }) {
+                                                                        st.pota_qso.active = None;
+                                                                    }
+                                                                }
+                                                            }
+                                                            if ui
+                                                                .small_button("×")
+                                                                .on_hover_text(format!(
+                                                                    "Dismiss {} from the queue (e.g., skip a persistent dupe)",
+                                                                    pe.call
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                if ohf_app::same_station_callsign(
+                                                                    &self.qso_call,
+                                                                    &pe.call,
+                                                                ) {
+                                                                    self.qso_call.clear();
+                                                                    self.qso_grid.clear();
+                                                                    self.qso_their_sig.clear();
+                                                                    self.qso_their_sig_info.clear();
+                                                                    self.qso_rst_sent.clear();
+                                                                    self.qso_rst_rcvd.clear();
+                                                                }
+                                                                self.ctrl
+                                                                    .dismiss_pota_pileup_call(&pe.call);
+                                                            }
+                                                        });
                                                         ui.end_row();
                                                     }
                                                 });
@@ -2871,6 +3446,8 @@ impl OhfGuiApp {
                                     self.qso_call = item.src.clone();
                                     if let Some(s) = item.snr_db {
                                         self.qso_rst_sent = format!("{s:+.0}");
+                                    } else {
+                                        self.qso_rst_sent.clear();
                                     }
                                     if let Some(pe) = pileup.iter().find(|p| {
                                         ohf_app::same_station_callsign(&p.call, &item.src)
@@ -2883,6 +3460,7 @@ impl OhfGuiApp {
                                             .map(|s| format!("{s:+}"))
                                             .unwrap_or_default();
                                     } else {
+                                        self.qso_grid.clear();
                                         self.qso_their_sig.clear();
                                         self.qso_their_sig_info.clear();
                                         self.qso_rst_rcvd.clear();
@@ -3121,13 +3699,36 @@ impl OhfGuiApp {
                         .hint_text("Type roundtable message...")
                         .desired_width((ui.available_width() - 62.0).max(80.0)),
                 );
-                let send = ui.button("Send").clicked()
-                    || (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                let rt_in_flight = self
+                    .ctrl
+                    .state
+                    .lock()
+                    .unwrap()
+                    .pota_qso
+                    .in_flight_peer()
+                    .map(str::to_owned);
+                let send_btn = ui
+                    .add_enabled(rt_in_flight.is_none(), egui::Button::new("Send"))
+                    .on_disabled_hover_text(
+                        rt_in_flight
+                            .as_deref()
+                            .map(|p| {
+                                format!(
+                                    "Fast-QSO TX / Chase RV3 ACK wait to {p} is in progress — wait for ACK/timeout or cancel TX first."
+                                )
+                            })
+                            .unwrap_or_default(),
+                    );
+                let send = send_btn.clicked()
+                    || (rt_in_flight.is_none()
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)));
                 if send && !self.tg_msg_input.trim().is_empty() {
                     let target = self.tg_active_target.trim().to_owned();
                     let msg = self.tg_msg_input.trim().to_owned();
-                    self.ctrl.send_talkgroup_chat(&target, &msg, None, None);
-                    self.tg_msg_input.clear();
+                    if self.ctrl.send_talkgroup_chat(&target, &msg, None, None).is_ok() {
+                        self.tg_msg_input.clear();
+                    }
                 }
             });
 
@@ -3173,9 +3774,13 @@ impl OhfGuiApp {
                             self.bul_title_input.trim().to_owned()
                         };
                         let bytes = self.bul_body_input.as_bytes().to_vec();
-                        self.ctrl
-                            .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None);
-                        self.bul_body_input.clear();
+                        if self
+                            .ctrl
+                            .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None)
+                            .is_ok()
+                        {
+                            self.bul_body_input.clear();
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
@@ -5320,19 +5925,56 @@ impl OhfGuiApp {
             ui.add_space(8.0);
 
             // APPLY / START MODEM BUTTON (right after Steps 1-3 so Step 4 tests live hardware!)
+            let pending_restart = self.ctrl.state.lock().unwrap().pending_restart_settings();
+            if !pending_restart.is_empty() {
+                egui::Frame::NONE
+                    .fill(Color32::from_rgb(72, 48, 14))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(232, 174, 62)))
+                    .corner_radius(5.0)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            pill(
+                                ui,
+                                "Restart required",
+                                Color32::from_rgb(156, 94, 18),
+                                Color32::from_rgb(255, 240, 200),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "Modified startup-only setting(s): {} — click 'Save & Start / Restart Modem' below to apply.",
+                                    pending_restart.join(", ")
+                                ))
+                                .size(11.5)
+                                .color(Color32::from_rgb(255, 228, 168)),
+                            );
+                        });
+                    });
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 let lifecycle_busy = self.ctrl.is_lifecycle_busy();
                 let setup_valid = self.is_setup_valid();
                 let start_label = if lifecycle_busy {
                     "Starting / Stopping Modem..."
+                } else if !pending_restart.is_empty() {
+                    "Save & Restart Modem (Apply Changes)"
                 } else {
                     "Save & Start / Restart Modem"
                 };
-                if ui
-                    .add_enabled(
-                        setup_valid && !lifecycle_busy,
-                        egui::Button::new(RichText::new(start_label).strong().size(13.0)),
+                let start_btn = if !pending_restart.is_empty() && !lifecycle_busy {
+                    egui::Button::new(
+                        RichText::new(start_label)
+                            .strong()
+                            .size(13.0)
+                            .color(Color32::from_rgb(255, 244, 214)),
                     )
+                    .fill(Color32::from_rgb(156, 90, 18))
+                } else {
+                    egui::Button::new(RichText::new(start_label).strong().size(13.0))
+                };
+                if ui
+                    .add_enabled(setup_valid && !lifecycle_busy, start_btn)
                     .on_disabled_hover_text(if lifecycle_busy {
                         "Modem start/stop transition is already in progress."
                     } else {
@@ -5511,7 +6153,7 @@ impl OhfGuiApp {
                         .on_disabled_hover_text(disabled_tip)
                         .clicked()
                     {
-                        self.ctrl.ptt_test(500);
+                        let _ = self.ctrl.ptt_test(500);
                     }
 
                     // Momentary click-and-hold calibration TX button (K5CG request)
@@ -7052,11 +7694,11 @@ impl OhfGuiApp {
                         .button(RichText::new("Accept QSY").strong().color(Color32::from_rgb(120, 240, 160)))
                         .clicked()
                     {
-                        self.ctrl.respond_qsy(true, Some(p.qid));
+                        let _ = self.ctrl.respond_qsy(true, Some(p.qid));
                         decided = true;
                     }
                     if ui.button("Decline").clicked() {
-                        self.ctrl.respond_qsy(false, Some(p.qid));
+                        let _ = self.ctrl.respond_qsy(false, Some(p.qid));
                         decided = true;
                     }
                 });

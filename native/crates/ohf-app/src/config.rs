@@ -1149,6 +1149,144 @@ impl ClientConfig {
             ohf_proto::pskreporter::sanitize_text_field(&self.qsl_ant)
         }
     }
+}
+
+/// Compare the `ClientConfig` snapshot that launched the running managed `ohf-modemd` daemon
+/// against the operator's current Setup edits, returning the human-readable categories of any
+/// startup-only settings that require a modem restart (`Save & Start / Restart Modem`) to take
+/// effect. Live-applied settings (TX gain, BUSY tuning, narrow slots, bandplan, QSY policy,
+/// ML ACM/BUSY mode, Deep-SNR RX toggle/center, Rapid QSO settings, display/QSL) are excluded.
+pub fn restart_required_settings_diff(
+    launched: &ClientConfig,
+    current: &ClientConfig,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    let eq_trim = |a: &str, b: &str| a.trim() == b.trim();
+    let eq_ci = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+
+    if launched.daemon_mode != current.daemon_mode
+        || !eq_trim(&launched.daemon_cmd, &current.daemon_cmd)
+        || (current.daemon_mode == DaemonMode::Remote
+            && (!eq_trim(&launched.remote_host, &current.remote_host)
+                || launched.remote_api_port != current.remote_api_port
+                || launched.remote_telemetry_port != current.remote_telemetry_port))
+    {
+        changed.push("Daemon Mode / Connection");
+    }
+    if !eq_ci(&launched.callsign, &current.callsign) {
+        changed.push("Callsign");
+    }
+    if !eq_ci(&launched.grid, &current.grid)
+        || launched.pwr_dbm != current.pwr_dbm
+        || (launched.beacon_interval_sec - current.beacon_interval_sec).abs() >= 0.5
+    {
+        changed.push("Grid / Power / Beacon");
+    }
+    if !eq_trim(&launched.audio_backend, &current.audio_backend)
+        || !eq_trim(&launched.audio_in, &current.audio_in)
+        || !eq_trim(&launched.audio_out, &current.audio_out)
+    {
+        changed.push("Audio Devices");
+    }
+    if launched.ptt_kind != current.ptt_kind
+        || !eq_trim(&launched.flrig_host, &current.flrig_host)
+        || launched.flrig_port != current.flrig_port
+        || !eq_trim(&launched.rigctld_host, &current.rigctld_host)
+        || launched.rigctld_port != current.rigctld_port
+        || launched.rigctld_managed != current.rigctld_managed
+        || launched.rigctld_model != current.rigctld_model
+        || !eq_trim(&launched.rigctld_rig_path, &current.rigctld_rig_path)
+        || launched.rigctld_serial_speed != current.rigctld_serial_speed
+        || !eq_trim(&launched.serial_port, &current.serial_port)
+        || !eq_trim(&launched.civ_port, &current.civ_port)
+        || launched.civ_baud != current.civ_baud
+        || !eq_ci(&launched.civ_addr, &current.civ_addr)
+        || !eq_trim(&launched.kenwood_port, &current.kenwood_port)
+        || launched.kenwood_baud != current.kenwood_baud
+        || !eq_trim(&launched.kenwood_ptt_mode, &current.kenwood_ptt_mode)
+        || !eq_trim(&launched.kenwood_ptt_port, &current.kenwood_ptt_port)
+        || launched.kenwood_rts_high != current.kenwood_rts_high
+    {
+        changed.push("CAT / PTT");
+    }
+    if !eq_ci(&launched.initial_gear, &current.initial_gear)
+        || !eq_ci(&launched.max_gear, &current.max_gear)
+    {
+        changed.push("Initial / Max Gear");
+    }
+    // Enabling Narrow-Only Lock (`false -> true`) is applied live via `SET_NARROW_ONLY`;
+    // only unlocking (`true -> false`) requires restarting the daemon.
+    if launched.narrow_only && !current.narrow_only {
+        changed.push("Narrow-Only Lock");
+    }
+    if launched.default_talkgroups != current.default_talkgroups {
+        changed.push("Default Talkgroups");
+    }
+    if launched.winlink_enabled != current.winlink_enabled
+        || (current.winlink_enabled
+            && (launched.winlink_ctrl_port != current.winlink_ctrl_port
+                || launched.winlink_data_port != current.winlink_data_port
+                || !eq_trim(&launched.tnc_vara_version, &current.tnc_vara_version)))
+    {
+        changed.push("Winlink TNC");
+    }
+    if launched.kiss_enabled != current.kiss_enabled
+        || (current.kiss_enabled && launched.kiss_port != current.kiss_port)
+    {
+        changed.push("KISS TNC");
+    }
+    if !eq_trim(&launched.rx_dir, &current.rx_dir)
+        || !eq_trim(&launched.log_dir, &current.log_dir)
+        || launched.save_failed_wavs != current.save_failed_wavs
+        || launched.max_failed_wavs != current.max_failed_wavs
+    {
+        changed.push("RX / Log Directories");
+    }
+    let station_meta_changed = launched.effective_pskreporter_antenna()
+        != current.effective_pskreporter_antenna()
+        || launched.effective_pskreporter_rig() != current.effective_pskreporter_rig();
+    if launched.pskreporter_enabled != current.pskreporter_enabled
+        || launched.pskreporter_ohfd_enabled != current.pskreporter_ohfd_enabled
+        || ((launched.pskreporter_enabled || current.pskreporter_enabled)
+            && (!eq_trim(&launched.pskreporter_host, &current.pskreporter_host)
+                || launched.pskreporter_port != current.pskreporter_port
+                || !eq_trim(&launched.pskreporter_mode, &current.pskreporter_mode)
+                || launched.pskreporter_include_hdr_only != current.pskreporter_include_hdr_only
+                || station_meta_changed))
+    {
+        changed.push("PSKReporter");
+    }
+    if launched.aprs_igate_enabled != current.aprs_igate_enabled
+        || (current.aprs_igate_enabled
+            && (!eq_trim(&launched.aprs_host, &current.aprs_host)
+                || launched.aprs_port != current.aprs_port))
+    {
+        changed.push("APRS-IS iGate");
+    }
+    if launched.sondehub_enabled != current.sondehub_enabled {
+        changed.push("SondeHub");
+    }
+    if launched.ohfd_directory_enabled != current.ohfd_directory_enabled
+        || (current.ohfd_directory_enabled
+            && (!eq_trim(&launched.ohfd_directory_url, &current.ohfd_directory_url)
+                || !eq_trim(&launched.ohfd_directory_web_url, &current.ohfd_directory_web_url)
+                || launched.ohfd_directory_no_spots != current.ohfd_directory_no_spots
+                || station_meta_changed))
+    {
+        changed.push("OHFD Directory (ohfd.org)");
+    }
+    if launched.ml_telemetry_enabled != current.ml_telemetry_enabled
+        || (current.ml_telemetry_enabled
+            && (launched.ml_telemetry_include_audio != current.ml_telemetry_include_audio
+                || !eq_trim(&launched.ml_telemetry_url, &current.ml_telemetry_url)))
+    {
+        changed.push("ML Telemetry");
+    }
+
+    changed
+}
+
+impl ClientConfig {
 
     /// Display name of the radio preset the operator actually selected.
     ///
@@ -2273,5 +2411,57 @@ mod tests {
         assert_eq!(parse_kenwood_ptt_mode("rts"), Ok("rts"));
         assert_eq!(parse_kenwood_ptt_mode("dtr"), Ok("dtr"));
         assert!(parse_kenwood_ptt_mode("cat-data").is_err());
+    }
+
+    #[test]
+    fn restart_required_settings_diff_flags_startup_only_and_ignores_live_settings() {
+        let launched = ClientConfig::default();
+        let mut live_only = launched.clone();
+        live_only.tx_gain = 0.22;
+        live_only.busy_sensitivity = "low".into();
+        live_only.narrow_slots_enabled = !launched.narrow_slots_enabled;
+        live_only.acm_mode = "ml".into();
+        live_only.ohfd_center_hz = 2550.0;
+        live_only.waterfall_fps = 30;
+        live_only.pota_qso.my_ref = "US-1234".into();
+        live_only.cw_id_enabled = !launched.cw_id_enabled;
+        live_only.monitor_dgrams = !launched.monitor_dgrams;
+        live_only.narrow_only = true; // enabling narrow_only is live-applied
+        live_only.pskreporter_host = "report.example.test".into(); // PSKReporter is OFF
+        assert!(
+            restart_required_settings_diff(&launched, &live_only).is_empty(),
+            "live-applied settings and disabled-feature fields must not require a modem restart"
+        );
+
+        // Unlocking narrow_only (true -> false) DOES require restart.
+        let launched_narrow = ClientConfig {
+            narrow_only: true,
+            ..Default::default()
+        };
+        let mut unlocked = launched_narrow.clone();
+        unlocked.narrow_only = false;
+        assert!(restart_required_settings_diff(&launched_narrow, &unlocked)
+            .contains(&"Narrow-Only Lock"));
+
+        // Changing antenna while only OHFD Directory is enabled flags OHFD Directory, not PSKReporter.
+        let launched_dir = ClientConfig {
+            ohfd_directory_enabled: true,
+            pskreporter_enabled: false,
+            ..Default::default()
+        };
+        let mut changed_ant = launched_dir.clone();
+        changed_ant.pskreporter_antenna = "EFHW-4010".into();
+        let ant_diff = restart_required_settings_diff(&launched_dir, &changed_ant);
+        assert!(ant_diff.contains(&"OHFD Directory (ohfd.org)"));
+        assert!(!ant_diff.contains(&"PSKReporter"));
+
+        let mut needs_restart = launched.clone();
+        needs_restart.ohfd_directory_enabled = true;
+        needs_restart.pskreporter_enabled = true;
+        needs_restart.kenwood_rts_high = true;
+        let diff = restart_required_settings_diff(&launched, &needs_restart);
+        assert!(diff.contains(&"OHFD Directory (ohfd.org)"));
+        assert!(diff.contains(&"PSKReporter"));
+        assert!(diff.contains(&"CAT / PTT"));
     }
 }

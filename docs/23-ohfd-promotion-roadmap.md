@@ -82,18 +82,13 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 ### Stage 4 — Ecosystem Bridges, Offline Field Tools & Closed-Loop HF ACK (`ohfd.org`) *(In Progress)*
 - [x] **Offline PWA Mode for `ohfd.org/tx` (Phone-to-Mic Field Transmitter):** Shipped (`2026-12-28`) Service Worker (`sw.js`, stale-while-revalidate for instant load on 1-bar LTE or Airplane Mode), Web App Manifest + retina/maskable icons, mobile-responsive layout, and `localStorage` station-info persistence so activators can generate live `OHFD30` audio **100% offline with zero cell service**.
   - [ ] Add a dedicated **Quick Self-Spot** tab/preset in `/tx/` (callsign, park/summit ref, `100 Hz` cross-band frequency & mode) once the `OHF-002 v1.0` schemas land.
-  - [ ] Add a lightweight **`OHFD30`-only WASM RX decoder** (`ohf-phy` → WASM) listening via phone mic / USB-C Digirig / Bluetooth audio so the offline PWA decodes closed-loop HF ACK bursts straight off the rig's speaker.
-- [ ] **POTA / SOTA Self-Spotting Bridge (`ohfd.org` → `pota.app`, SOTAwatch & DXCluster):**
-  - Opt-in server-side gateway in `ohfd.org` that watches incoming decoded OHFD spots carrying `Schema 5` (Self-Spot / Rendezvous) + optional paired `Schema 4` (`category=1`) mode/comment frames and posts a deduplicated self-spot to **POTA (`pota.app`)**, **SOTAwatch**, and/or DXCluster, with abuse/rate-limit safeguards.
-- [ ] **Closed-Loop HF ACK Gateway Network (`ohfd.org` + `ohf-modemd --ohfd-ack-gateway`):**
-  - Closes the feedback loop for off-grid activators, backcountry check-ins, and EmComm SitReps with **zero cell service**: once `ohfd.org` confirms `pota.app` / SOTAwatch / webhook delivery (`HTTP 200 OK`), it grants a single-winner lease to **one** online volunteer ACK gateway on that band (2–3 continental gateways cover all of North America at `-21.8 dB`).
-  - After a mandatory BUSY check + per-callsign rate limit, the gateway replies with a single `27.5 s` **`OHFD30` `Schema 7.0` ACK** (`50 Hz` BW, echoing the activator's `seq 0..7` + unhashed 6-char target call + `SPOT_OK` / `SPOT_REJECTED` / `CHECKIN_OK` / `EMCOMM_ACK` reason, with the gateway's own callsign in the header for § 97.119 ID).
-  - **Explicit Opt-In & Safety Contract (Zero Surprises):** Strictly **off by default** and completely separate from passive `ohfd.org` skimming; requires explicit `--ohfd-ack-gateway` / Setup toggle with a clear Part 97 unattended-TX notice, authenticated gateway token, operator-configured **TX band allowlist** (only antenna-resonant bands), TX drive & duty-cycle/rate caps (e.g. max 1 ACK/min, 10/hr), and mandatory BUSY + PTT watchdog + TX Hold override.
-  - **FCC Part 97 compliance:** 80m (`3.585`) & 30m (`10.145`) sit inside **47 CFR § 97.221(b)**; 40m / 20m / 15m / 10m are explicitly authorized under **47 CFR § 97.221(c)** (`≤ 500 Hz` RTTY/data emission responding to interrogation from a locally or remotely controlled station; `OHFD30` is `50 Hz` — 10× below the limit).
-  - **Gateway Hardware Paths:**
-    - **Hermes-Lite 2 (HL2):** Ideal multi-band power-user node — simultaneous 4+ band direct-sampling RX (`38.4 MHz` DDC) + built-in 5 W TX (`160m–10m` with N2ADR LPF; run at ~2.5–3.5 W for continuous-envelope thermal margin) over pure Ethernet (`Quisk`/`SparkSDR`/`ka9q-radio` today; future lightweight native Rust OpenHPSDR Protocol-1 driver in `ohf-rig`).
-    - **Dedicated Homebrew 5 W Class-E Gateway:** Open-source Etherkit / *Applied Etherics* hardware project (Si5351A + 5 W Class-E PA at ~85–90% efficiency — runs cool on 27.5 s continuous-envelope 8-FSK — paired with a compact SDR or Tayloe RX on a Raspberry Pi), plus off-the-shelf QRP rigs (QDX/QMX) or existing `ohf-modemd` shack transceivers.
-  - **Unified across all field frontends:** works zero-cable on a phone (`ohfd.org/tx` PWA speaker → mic + mic ← speaker), over USB-C/Bluetooth Digirig audio in the browser or a **future native Android app** wrapping `libohf` (adding USB-Serial / Bluetooth CI-V CAT & PTT for **one-tap auto-tune → self-spot → ACK confirm → auto-QSY**), and natively inside `ohf-gui` / `ohf-tui` (`ohf-modemd`).
+  - [x] Added a lightweight **`OHFD30`-only WASM RX decoder** (`ohf-phy` → WASM) listening via phone mic / USB-C Digirig / Bluetooth audio so the offline PWA decodes closed-loop HF ACK bursts straight off the rig's speaker.
+- [x] **POTA Self-Spotting Bridge (`ohfd.org` → `pota.app` — Live on 40m):**
+  - Server-side gateway in `ohfd.org` watches incoming decoded OHFD `Schema 5` Self-Spot frames (including `CW` and `QRT`) and posts deduplicated self-spots to **`pota.app`** with abuse/rate-limit safeguards (verified live on 40m with `v0.7.1-beta.3`).
+  - [ ] Extend bridge to **SOTAwatch** and **DXCluster** + optional paired `Schema 4` (`category=1`) mode/comment frames.
+- [x] **Closed-Loop HF ACK Gateway Network (`ohfd.org` + `ohf-modemd --ohfd-ack-gateway` — Shipped in `v0.7.1-beta.3`, `#183`):**
+  - Attended-only `--ohfd-ack-gateway`, `OHF_DIRECTORY_TOKEN` authentication, `/api/v1/ack/claim` + `/api/v1/ack/complete`, and `27.5 s` `OHFD30` `Schema 7.0` (`SPOT_OK` / `SPOT_REJECTED`) RF confirmations shipped and verified live on 40m with POTA `CW` and `QRT` self-spots.
+  - [ ] Expand to 2–3 continental volunteer ACK gateways (plus `CHECKIN_OK` / `EMCOMM_ACK` leases, Hermes-Lite 2 turnkey node, and dedicated ESP32-S3 5 W Class-E gateway hardware).
 
 ---
 
@@ -173,7 +168,7 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 7. **Schema 1 HAB / Pico-Balloon Redesign (`#169` with `VK5QI` / SondeHub):**
    - Incorporate payload-originated GPS UTC timestamp (`sec_of_min` 6-bit field for exact SondeHub multi-receiver deduplication; proposed to `VK5QI` on `#169`) and community-vetted balloon fields before freezing the v1.0 wire spec.
 
-### Agreed Pre-`v1.0` `OHF-002` Schema Layout *(Waiting on `VK5QI` `#169` for One Clean Wire Break)*
+### Shipped `OHF-002 v1.0` Schema Layout *(Frozen in `v0.7.0-beta.6`, `#174`)*
 
 - **Schemas `0` (Beacon), `3` (APRS `T#`), `4` (ShortText):** unchanged (100% backward-compatible with current on-air beacons; `Schema 4` `category=1` pairs with `Schema 5` `mode=14 OTHER/SEE_TEXT` for arbitrary future modes/comments).
 - **Schema `1` (Balloon):** add 6-bit `sec_of_min` (`0..59`, `63=N/A`) for SondeHub UTC snapping (awaiting `VK5QI` sign-off on `#169`).
@@ -202,8 +197,9 @@ Hosted on **Cloudflare Workers + D1 + Static Assets** (Workers Paid \$5/mo with 
 
 ---
 
-## Follow-Up Notes (`v0.7.x` UX/UI Overhaul)
+## Follow-Up Notes (`v0.7.1` / `v0.7.x` UX/UI Overhaul)
 
-- [ ] **Restart-required Setup clarity (`ohf-gui` & `ohf-tui`):** Clearly distinguish live-applied settings from settings that require a modem restart (iGate/fan-out toggles including `OHFD Directory (ohfd.org)`, PSKReporter, APRS-IS, SondeHub, ML telemetry, audio/CAT, Winlink/KISS)—e.g., show an explicit "Restart required" badge/banner whenever a restart-only setting is modified and prompt/highlight **Save & Restart Modem** so operators don't assume a checkbox took effect immediately. (Part of the broader `v0.7.x` UX/UI overhaul.)
-- [ ] **Deep SNR TX schema selector styling (`ohf-gui`):** Make the `Beacon` / `Short Text` (and future schemas) selector clearly read as a segmented toggle / radio group with a `"Type:"` label so operators don't mistake it for plain action pushbuttons.
+- [x] **Rapid QSO (POTA/SOTA) UX/UI tightening & operator flow guide (`#181`):** Step-by-step Activator vs. Hunter 2-turn Quick-ACK operator guide ([docs/25-pota-sota-rapid-qso-guide.md](25-pota-sota-rapid-qso-guide.md)), guided 4-step QSO progression strip + single next-action button emphasis, Hunter 60 s queue standby, Field `Auto-CQ`, per-row `×` dismiss, P2P-rover-aware dupe detection, explicit `Auto-Logged ✓` vs. `Dupe` pill status, `R:` preservation, and disabled `TU + Next` hint.
+- [x] **Restart-required Setup clarity (`ohf-gui` & `ohf-tui`):** Live diff against the running managed daemon's startup config shows an explicit amber **"Restart required"** badge/banner listing modified startup-only settings and highlights **Save & Restart Modem** (without false alerts on live-applied settings).
+- [x] **Deep SNR TX schema selector styling (`ohf-gui`):** Added an explicit `"Type:"` label and framed radio-segmented `● Beacon` / `○ Short Text` selector so operators never mistake it for action pushbuttons.
 

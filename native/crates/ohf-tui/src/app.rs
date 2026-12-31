@@ -669,8 +669,10 @@ impl TuiApp {
                 return true;
             }
             KeyCode::F(9) => {
-                self.ctrl.id_now();
-                self.set_notice("CW ID TX requested.", false);
+                match self.ctrl.id_now() {
+                    Ok(()) => self.set_notice("CW ID TX requested.", false),
+                    Err(msg) => self.set_notice(msg, true),
+                }
                 return true;
             }
             KeyCode::F(10) => {
@@ -1196,12 +1198,19 @@ impl TuiApp {
             KeyCode::Char('C') => {
                 self.ctrl.clear_heard();
                 self.ctrl.clear_pota_pileup();
-                self.ctrl.clear_active_fast_qso();
+                let cleared_active = self.ctrl.clear_active_fast_qso().is_ok();
                 self.heard_selected = 0;
-                self.set_notice(
-                    "Cleared heard stations, pileup queue, and active Quick-ACK.",
-                    false,
-                );
+                if cleared_active {
+                    self.set_notice(
+                        "Cleared heard stations, pileup queue, and active Quick-ACK.",
+                        false,
+                    );
+                } else {
+                    self.set_notice(
+                        "Cleared heard/pileup; in-flight Fast-QSO kept (run /cancel to abort TX).",
+                        true,
+                    );
+                }
                 true
             }
             KeyCode::Char('w') => {
@@ -1244,6 +1253,28 @@ impl TuiApp {
             KeyCode::Char('t') => {
                 let (outcome, seq_before) = self.run_command("/tunext");
                 self.show_outcome(outcome, seq_before);
+                true
+            }
+            KeyCode::Char('x') => {
+                let target = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    heard_list
+                        .get(self.heard_selected)
+                        .and_then(|(c, _, _, _)| {
+                            st.pota_qso
+                                .pileup
+                                .iter()
+                                .find(|p| ohf_app::same_station_callsign(&p.call, c))
+                                .map(|p| p.call.clone())
+                        })
+                        .or_else(|| st.pota_qso.pileup.front().map(|p| p.call.clone()))
+                };
+                if let Some(call) = target {
+                    let (outcome, seq_before) = self.run_command(&format!("/dismiss {call}"));
+                    self.show_outcome(outcome, seq_before);
+                } else {
+                    self.set_notice("Pileup queue is already empty.", false);
+                }
                 true
             }
             KeyCode::Char('g') => {
@@ -1311,8 +1342,10 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('b') => {
-                self.ctrl.send_beacon_now();
-                self.set_notice("Beacon TX requested.", false);
+                match self.ctrl.send_beacon_now() {
+                    Ok(()) => self.set_notice("Beacon TX requested.", false),
+                    Err(msg) => self.set_notice(msg, true),
+                }
                 true
             }
             KeyCode::Char('f') => {
@@ -1397,8 +1430,10 @@ impl TuiApp {
             }
             KeyCode::Char('T') | KeyCode::Char('t') => {
                 if self.confirm_or_arm('t', "Press t again within 3 s to key PTT for 500 ms.") {
-                    self.ctrl.ptt_test(500);
-                    self.set_notice("PTT test requested (500 ms).", false);
+                    match self.ctrl.ptt_test(500) {
+                        Ok(()) => self.set_notice("PTT test requested (500 ms).", false),
+                        Err(msg) => self.set_notice(msg, true),
+                    }
                 }
                 true
             }
