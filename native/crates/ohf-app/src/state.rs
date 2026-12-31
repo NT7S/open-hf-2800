@@ -5019,9 +5019,9 @@ impl AppController {
 
     /// Clear non-in-flight Fast-QSO state (completed pills, standby cooldowns, and idle/terminal
     /// active status). Never drops an in-flight Chase ACK wait without canceling the daemon burst;
-    /// when an in-flight TX is active, returns `false` without mutating any Fast-QSO state
+    /// when an in-flight TX is active, returns `Err(reason)` without mutating any Fast-QSO state
     /// (preserving RR73 prompts and active tracking).
-    pub fn clear_active_fast_qso(&self) -> bool {
+    pub fn clear_active_fast_qso(&self) -> Result<(), String> {
         let mut st = self.state.lock().unwrap();
         let in_flight = st
             .pota_qso
@@ -5029,25 +5029,26 @@ impl AppController {
             .as_ref()
             .filter(|a| a.phase.is_in_flight())
             .map(|a| (a.peer_call.clone(), a.tx_seq));
-        let cleared = if let Some((peer, seq)) = in_flight {
+        let res = if let Some((peer, seq)) = in_flight {
             let cancel_hint = match seq {
                 Some(s) => format!("cancel TX #{s} (/cancel {s})"),
                 None => "cancel TX (/cancel all)".into(),
             };
-            st.set_last_notice(format!(
+            let msg = format!(
                 "Fast-QSO TX to {peer} is still in progress — wait for ACK/timeout or {cancel_hint}."
-            ));
-            false
+            );
+            st.set_last_notice(msg.clone());
+            Err(msg)
         } else {
             st.pota_qso.active = None;
             st.pota_qso.clear_hunter_standby();
             st.pota_qso.activator_cooldown_until = None;
             st.pota_qso.clear_completed();
-            true
+            Ok(())
         };
         drop(st);
         (self.wake_ui)();
-        cleared
+        res
     }
 
     /// Send a Rapid / Field QSO `CQ` burst on `StreamId::Qso` (compact CBOR in Field mode when
@@ -5102,6 +5103,11 @@ impl AppController {
             st.set_last_notice("Set your callsign in Setup before transmitting CQ.");
             (self.wake_ui)();
             return false;
+        }
+        // Prevent any running OHFD repeat / band-hop sequence from contending with a Rapid QSO CQ.
+        if required_auto_cq_gen.is_none() {
+            self.stop_ohfd_repeat("Fast-QSO CQ started", false);
+            self.stop_ohfd_hop("Fast-QSO CQ started", false);
         }
         let explicit_narrow = cfg.narrow_gear != crate::pota_qso::NarrowQsoGear::Auto;
         let is_narrow = explicit_narrow
@@ -5250,8 +5256,11 @@ impl AppController {
             return;
         }
 
-        // Stop any running Auto-CQ before answering a caller so Auto-CQ never fires mid-QSO.
+        // Stop any running Auto-CQ, OHFD repeat, or band hopping before answering a caller so
+        // automated sequences never fire mid-QSO or collide with Chase RV3 ACK waits.
         self.stop_auto_cq("Working station");
+        self.stop_ohfd_repeat("Fast-QSO TX started", false);
+        self.stop_ohfd_hop("Fast-QSO TX started", false);
 
         // Auto-follow the caller's narrow slot and reset prior completion / standby cues.
         {
@@ -6427,9 +6436,9 @@ impl AppController {
         self.send_cmd_async(ControlCmd::TxCancel { seq, kind });
     }
 
-    pub fn id_now(&self) -> bool {
-        if self.reject_if_fast_qso_in_flight("sending CW ID").is_some() {
-            return false;
+    pub fn id_now(&self) -> Result<(), String> {
+        if let Some(err) = self.reject_if_fast_qso_in_flight("sending CW ID") {
+            return Err(err);
         }
         let cw = {
             let st = self.state.lock().unwrap();
@@ -6442,14 +6451,16 @@ impl AppController {
             text: String::new(),
             cw,
         });
-        true
+        Ok(())
     }
 
-    pub fn send_beacon_now(&self) -> bool {
-        let (in_flight_peer, grid, pwr, caps, narrow, slot) = {
+    pub fn send_beacon_now(&self) -> Result<(), String> {
+        if let Some(err) = self.reject_if_fast_qso_in_flight("sending a beacon") {
+            return Err(err);
+        }
+        let (grid, pwr, caps, narrow, slot) = {
             let st = self.state.lock().unwrap();
             (
-                st.pota_qso.in_flight_peer().map(str::to_owned),
                 st.config.grid.clone(),
                 st.config.pwr_dbm,
                 st.config.beacon_caps,
@@ -6457,13 +6468,6 @@ impl AppController {
                 st.active_slot_hz,
             )
         };
-        if let Some(peer) = in_flight_peer {
-            self.state.lock().unwrap().set_last_notice(format!(
-                "Fast-QSO TX / Chase RV3 ACK wait to {peer} is in progress — wait for ACK/timeout or cancel TX before sending a beacon."
-            ));
-            (self.wake_ui)();
-            return false;
-        }
         self.send_cmd_async(ControlCmd::BeaconTx {
             grid: if grid.is_empty() { None } else { Some(grid) },
             pwr_dbm: Some(pwr),
@@ -6471,7 +6475,7 @@ impl AppController {
             narrow: Some(narrow),
             carrier_hz: Some(slot),
         });
-        true
+        Ok(())
     }
 
     /// fix11: change a few Setup fields in memory now; returns what the background save needs.
@@ -6846,14 +6850,12 @@ impl AppController {
         });
     }
 
-    pub fn ptt_test(&self, duration_ms: u16) {
-        if self
-            .reject_if_fast_qso_in_flight("running a PTT test")
-            .is_some()
-        {
-            return;
+    pub fn ptt_test(&self, duration_ms: u16) -> Result<(), String> {
+        if let Some(err) = self.reject_if_fast_qso_in_flight("running a PTT test") {
+            return Err(err);
         }
         self.send_cmd_async(ControlCmd::PttTest { duration_ms });
+        Ok(())
     }
 
     /// Return the normalized active RF band key (e.g. `"15m"`), if a dial frequency is known.
@@ -7131,17 +7133,14 @@ impl AppController {
         text: &str,
         gear: Option<String>,
         carrier_hz: Option<f32>,
-    ) -> bool {
+    ) -> Result<(), String> {
         let trimmed = text.trim();
         let raw_g = group.trim();
         if trimmed.is_empty() || raw_g.is_empty() {
-            return false;
+            return Err("Talkgroup and message must not be empty.".into());
         }
-        if self
-            .reject_if_fast_qso_in_flight("sending a talkgroup message")
-            .is_some()
-        {
-            return false;
+        if let Some(err) = self.reject_if_fast_qso_in_flight("sending a talkgroup message") {
+            return Err(err);
         }
         let norm_g = if raw_g.starts_with('#') {
             raw_g.to_ascii_uppercase()
@@ -7181,7 +7180,7 @@ impl AppController {
             max_retries: None,
             retry_timeout_sec: None,
         });
-        true
+        Ok(())
     }
 
     pub fn set_relay_enabled(&self, enabled: bool) {
@@ -7281,26 +7280,25 @@ impl AppController {
         gear: Option<String>,
         compress: bool,
         carrier_hz: Option<f32>,
-    ) {
-        if self
-            .reject_if_fast_qso_in_flight("sending a bulletin")
-            .is_some()
-        {
-            return;
+    ) -> Result<(), String> {
+        if let Some(err) = self.reject_if_fast_qso_in_flight("sending a bulletin") {
+            return Err(err);
         }
         if bytes.is_empty() {
-            self.state.lock().unwrap().set_last_notice("Bulletin payload is empty.");
+            let msg = "Bulletin payload is empty.".to_owned();
+            self.state.lock().unwrap().set_last_notice(msg.clone());
             (self.wake_ui)();
-            return;
+            return Err(msg);
         }
         if bytes.len() > ohf_proto::MAX_BULLETIN_BYTES {
-            self.state.lock().unwrap().set_last_notice(format!(
+            let msg = format!(
                 "Bulletin too large ({} B; max {} B / 64 KiB).",
                 bytes.len(),
                 ohf_proto::MAX_BULLETIN_BYTES
-            ));
+            );
+            self.state.lock().unwrap().set_last_notice(msg.clone());
             (self.wake_ui)();
-            return;
+            return Err(msg);
         }
         let dst_norm = dst.trim().to_ascii_uppercase();
         let title_owned = title.trim().to_owned();
@@ -7353,6 +7351,7 @@ impl AppController {
             }
             wake();
         });
+        Ok(())
     }
 
     pub fn send_bulletin_file(
@@ -7369,7 +7368,7 @@ impl AppController {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .unwrap_or("bulletin.bin");
-                self.send_bulletin(dst, title, bytes, gear, compress, carrier_hz);
+                let _ = self.send_bulletin(dst, title, bytes, gear, compress, carrier_hz);
             }
             Err(e) => {
                 self.state.lock().unwrap().set_last_notice(e);
@@ -7586,7 +7585,12 @@ impl AppController {
         });
     }
 
-    pub fn respond_qsy(&self, accept: bool, qid: Option<u16>) {
+    pub fn respond_qsy(&self, accept: bool, qid: Option<u16>) -> Result<(), String> {
+        if accept {
+            if let Some(err) = self.reject_if_fast_qso_in_flight("accepting coordinated QSY") {
+                return Err(err);
+            }
+        }
         {
             let mut st = self.state.lock().unwrap();
             st.pending_qsy = None;
@@ -7621,6 +7625,7 @@ impl AppController {
             }
             wake();
         });
+        Ok(())
     }
 
     pub fn cancel_qsy(&self) {
@@ -8224,11 +8229,12 @@ impl AppController {
                                         let wf_flags = st.waterfall.state_flags;
                                         let wf_mask = state_flags::PTT | state_flags::RX_SYNC;
                                         let wf_busy = (wf_flags & wf_mask) != 0;
-                                        let ls_busy = ls_opt.as_ref().is_some_and(|l| {
-                                            !l.tx_pending.is_empty()
-                                                || l.pending_dgrams > 0
-                                                || l.tx_queue_bytes > 0
-                                        });
+                                        let ls_busy = st.pota_qso.in_flight_peer().is_some()
+                                            || ls_opt.as_ref().is_some_and(|l| {
+                                                !l.tx_pending.is_empty()
+                                                    || l.pending_dgrams > 0
+                                                    || l.tx_queue_bytes > 0
+                                            });
                                         if wf_busy || ls_busy {
                                             st.ohfd_repeat.phase = OhfdRepeatPhase::Waiting {
                                                 wait_until: now
@@ -8354,10 +8360,21 @@ impl AppController {
                         prev_tx_count,
                     }) = dispatch_cmd
                     {
-                        // Re-check generation right before sending so a concurrent Stop/Abort
-                        // never races into a brand-new 27.5-110 s transmission.
+                        // Re-check generation and in-flight Fast-QSO Chase wait right before
+                        // sending so a concurrent Stop/Abort or Fast-QSO never races into a
+                        // brand-new 27.5-110 s transmission.
                         if ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen {
                             break;
+                        }
+                        if ctrl_c
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pota_qso
+                            .in_flight_peer()
+                            .is_some()
+                        {
+                            continue;
                         }
                         let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         let conn = ctrl_c.conn.lock().unwrap().clone();
@@ -8365,12 +8382,14 @@ impl AppController {
                             Some(c) => c.send_cmd(&cmd),
                             None => Err(crate::client::ClientError::Disconnected),
                         };
-                        // If Stop / Abort / TX Hold / Link Connect occurred while OHFD_TX was in
-                        // flight and the daemon accepted it, immediately send OHFD_ABORT so the
-                        // just-launched burst cannot stay on air un-aborted.
+                        // If Stop / Abort / TX Hold / Link Connect / Fast-QSO occurred while
+                        // OHFD_TX was in flight and the daemon accepted it, immediately send
+                        // OHFD_ABORT so the just-launched burst cannot stay on air un-aborted.
                         let cancelled_in_flight =
-                            ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen
-                                || !ctrl_c.state.lock().unwrap().ohfd_repeat.active;
+                            ctrl_c.ohfd_repeat_gen.load(Ordering::SeqCst) != my_gen || {
+                                let st = ctrl_c.state.lock().unwrap();
+                                !st.ohfd_repeat.active || st.pota_qso.in_flight_peer().is_some()
+                            };
                         if cancelled_in_flight {
                             if let Ok(ref resp) = send_res {
                                 if resp.ok {
@@ -8965,9 +8984,11 @@ impl AppController {
                                 && !any_tx_active
                             {
                                 // Only defer band-hop OHFD TX for active TX/PTT, incoming L2
-                                // sync, or queued L2 traffic — NOT passive passband BUSY.
+                                // sync, queued L2 traffic, or an in-flight Fast-QSO Chase wait —
+                                // NOT passive passband BUSY.
                                 let wf_mask = state_flags::PTT | state_flags::RX_SYNC;
                                 let busy_now = (st.waterfall.state_flags & wf_mask) != 0
+                                    || st.pota_qso.in_flight_peer().is_some()
                                     || ls_opt.as_ref().is_some_and(|l| {
                                         l.tx_waiting_busy
                                             || l.pending_dgrams > 0
@@ -9059,6 +9080,7 @@ impl AppController {
                                 st.ohfd_hop.phase,
                                 OhfdHopPhase::Listening | OhfdHopPhase::Settling
                             ) && !any_tx_active
+                                && st.pota_qso.in_flight_peer().is_none()
                                 && st.ohfd_hop.next_hop_at.is_some_and(|t| now >= t)
                             {
                                 let sticky_extend = st.ohfd_hop.config.mode == OhfdHopMode::MlSmart
@@ -9227,13 +9249,25 @@ impl AppController {
                         if ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen {
                             break;
                         }
+                        if ctrl_c
+                            .state
+                            .lock()
+                            .unwrap()
+                            .pota_qso
+                            .in_flight_peer()
+                            .is_some()
+                        {
+                            continue;
+                        }
                         let captured_epoch = ctrl_c.state.lock().unwrap().conn_epoch;
                         let conn = ctrl_c.conn.lock().unwrap().clone();
                         if let Some(c) = conn {
                             let res = c.send_cmd(&cmd);
                             let cancelled_in_flight =
-                                ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen
-                                    || !ctrl_c.state.lock().unwrap().ohfd_hop.active;
+                                ctrl_c.ohfd_hop_gen.load(Ordering::SeqCst) != my_gen || {
+                                    let st = ctrl_c.state.lock().unwrap();
+                                    !st.ohfd_hop.active || st.pota_qso.in_flight_peer().is_some()
+                                };
                             if cancelled_in_flight {
                                 if let Ok(ref v) = res {
                                     if v.ok {

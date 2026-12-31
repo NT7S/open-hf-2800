@@ -4834,12 +4834,18 @@ winlink_enabled = true
         ctrl.send_dgram("CQ", "cq chat", ohf_proto::StreamId::RawCq as u8, Some("N1".into()), Some(1150.0));
         ctrl.send_dgram("W1AW", "hi", ohf_proto::StreamId::Chat as u8, Some("N1".into()), Some(1150.0));
         assert!(ctrl.send_pota_ohfd_self_spot().is_err(), "self-spot must refuse during Chase wait");
-        assert!(!ctrl.send_beacon_now(), "micro-beacon must refuse during Chase wait");
-        assert!(!ctrl.id_now(), "CW ID must refuse during Chase wait");
+        assert!(ctrl.send_beacon_now().is_err(), "micro-beacon must refuse during Chase wait");
+        assert!(ctrl.id_now().is_err(), "CW ID must refuse during Chase wait");
         assert!(
-            !ctrl.send_talkgroup_chat("#PNWNET", "hi", None, None),
+            ctrl.send_talkgroup_chat("#PNWNET", "hi", None, None).is_err(),
             "talkgroup send must refuse during Chase wait"
         );
+        assert!(ctrl.ptt_test(500).is_err(), "PTT test must refuse during Chase wait");
+        assert!(
+            ctrl.send_bulletin("#PNWNET", "test", b"hello".to_vec(), None, true, None).is_err(),
+            "bulletin send must refuse during Chase wait"
+        );
+        assert!(ctrl.respond_qsy(true, Some(1)).is_err(), "QSY accept must refuse during Chase wait");
         let tg_before = ctrl.state.lock().unwrap().talkgroup_feed.len();
         ctrl.send_ohfd_beacon("OHFD30", None);
         assert!(
@@ -4855,7 +4861,7 @@ winlink_enabled = true
         assert!(ctrl.send_fast_qso_tu_next("K7WAIT").is_none());
         ctrl.send_fast_qso_turn("K7NEXT", "EXCH", "", None, Some(1700.0), "", "", "", "", "");
         assert!(
-            !ctrl.clear_active_fast_qso(),
+            ctrl.clear_active_fast_qso().is_err(),
             "Clear must not drop an in-flight Chase lock without canceling the daemon burst"
         );
         assert_eq!(
@@ -4883,9 +4889,21 @@ winlink_enabled = true
             assert!(st.qso_log.iter().any(|e| e.call == "K7WAIT"));
         }
         assert!(
-            ctrl.clear_active_fast_qso(),
+            ctrl.clear_active_fast_qso().is_ok(),
             "Clear succeeds once K7WAIT is no longer in-flight"
         );
+        // Starting a Rapid QSO CQ must stop any already-running OHFD repeat / band-hop sequence.
+        {
+            let mut st = ctrl.state.lock().unwrap();
+            st.ohfd_repeat.active = true;
+            st.ohfd_hop.active = true;
+        }
+        ctrl.send_fast_qso_cq(Some(1150.0));
+        {
+            let st = ctrl.state.lock().unwrap();
+            assert!(!st.ohfd_repeat.active, "Rapid QSO CQ must stop active OHFD repeat");
+            assert!(!st.ohfd_hop.active, "Rapid QSO CQ must stop active OHFD hop");
+        }
         // Hunter role must refuse custom-message Auto-CQ as well as Field Auto-CQ.
         {
             let mut st = ctrl.state.lock().unwrap();

@@ -669,20 +669,9 @@ impl TuiApp {
                 return true;
             }
             KeyCode::F(9) => {
-                if self.ctrl.id_now() {
-                    self.set_notice("CW ID TX requested.", false);
-                } else {
-                    let msg = self
-                        .ctrl
-                        .state
-                        .lock()
-                        .unwrap()
-                        .last_notice
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "Fast-QSO TX is in progress — wait or run /cancel.".into()
-                        });
-                    self.set_notice(msg, true);
+                match self.ctrl.id_now() {
+                    Ok(()) => self.set_notice("CW ID TX requested.", false),
+                    Err(msg) => self.set_notice(msg, true),
                 }
                 return true;
             }
@@ -1209,7 +1198,7 @@ impl TuiApp {
             KeyCode::Char('C') => {
                 self.ctrl.clear_heard();
                 self.ctrl.clear_pota_pileup();
-                let cleared_active = self.ctrl.clear_active_fast_qso();
+                let cleared_active = self.ctrl.clear_active_fast_qso().is_ok();
                 self.heard_selected = 0;
                 if cleared_active {
                     self.set_notice(
@@ -1353,20 +1342,9 @@ impl TuiApp {
                 true
             }
             KeyCode::Char('b') => {
-                if self.ctrl.send_beacon_now() {
-                    self.set_notice("Beacon TX requested.", false);
-                } else {
-                    let msg = self
-                        .ctrl
-                        .state
-                        .lock()
-                        .unwrap()
-                        .last_notice
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "Fast-QSO TX is in progress — wait or run /cancel.".into()
-                        });
-                    self.set_notice(msg, true);
+                match self.ctrl.send_beacon_now() {
+                    Ok(()) => self.set_notice("Beacon TX requested.", false),
+                    Err(msg) => self.set_notice(msg, true),
                 }
                 true
             }
@@ -1452,8 +1430,10 @@ impl TuiApp {
             }
             KeyCode::Char('T') | KeyCode::Char('t') => {
                 if self.confirm_or_arm('t', "Press t again within 3 s to key PTT for 500 ms.") {
-                    self.ctrl.ptt_test(500);
-                    self.set_notice("PTT test requested (500 ms).", false);
+                    match self.ctrl.ptt_test(500) {
+                        Ok(()) => self.set_notice("PTT test requested (500 ms).", false),
+                        Err(msg) => self.set_notice(msg, true),
+                    }
                 }
                 true
             }

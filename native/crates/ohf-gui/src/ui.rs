@@ -2615,7 +2615,7 @@ impl OhfGuiApp {
                 .on_hover_text("Clear Work, Grid, Ref, S, R fields, cooldowns, and completed pills")
                 .on_disabled_hover_text(&in_flight_tip)
                 .clicked()
-                && self.ctrl.clear_active_fast_qso()
+                && self.ctrl.clear_active_fast_qso().is_ok()
             {
                 self.qso_call.clear();
                 self.qso_grid.clear();
@@ -3726,7 +3726,7 @@ impl OhfGuiApp {
                 if send && !self.tg_msg_input.trim().is_empty() {
                     let target = self.tg_active_target.trim().to_owned();
                     let msg = self.tg_msg_input.trim().to_owned();
-                    if self.ctrl.send_talkgroup_chat(&target, &msg, None, None) {
+                    if self.ctrl.send_talkgroup_chat(&target, &msg, None, None).is_ok() {
                         self.tg_msg_input.clear();
                     }
                 }
@@ -3774,9 +3774,13 @@ impl OhfGuiApp {
                             self.bul_title_input.trim().to_owned()
                         };
                         let bytes = self.bul_body_input.as_bytes().to_vec();
-                        self.ctrl
-                            .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None);
-                        self.bul_body_input.clear();
+                        if self
+                            .ctrl
+                            .send_bulletin(&dst, &title, bytes, None, self.bul_compress, None)
+                            .is_ok()
+                        {
+                            self.bul_body_input.clear();
+                        }
                     }
                 });
                 ui.horizontal(|ui| {
@@ -6149,7 +6153,7 @@ impl OhfGuiApp {
                         .on_disabled_hover_text(disabled_tip)
                         .clicked()
                     {
-                        self.ctrl.ptt_test(500);
+                        let _ = self.ctrl.ptt_test(500);
                     }
 
                     // Momentary click-and-hold calibration TX button (K5CG request)
@@ -7690,11 +7694,11 @@ impl OhfGuiApp {
                         .button(RichText::new("Accept QSY").strong().color(Color32::from_rgb(120, 240, 160)))
                         .clicked()
                     {
-                        self.ctrl.respond_qsy(true, Some(p.qid));
+                        let _ = self.ctrl.respond_qsy(true, Some(p.qid));
                         decided = true;
                     }
                     if ui.button("Decline").clicked() {
-                        self.ctrl.respond_qsy(false, Some(p.qid));
+                        let _ = self.ctrl.respond_qsy(false, Some(p.qid));
                         decided = true;
                     }
                 });
