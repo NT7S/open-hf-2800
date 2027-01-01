@@ -13,7 +13,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -46,6 +46,13 @@ use crate::pskreporter::{PskConfig, PskReporterClient};
 
 const DEDUP_TTL_SEC: f64 = 180.0;
 const DEDUP_FREQ_TOL_HZ: f64 = 3.0;
+/// Maximum start-sample jitter (4.0 s @ 800 Hz) tolerated when recognizing the exact same
+/// physical burst across overlapping rescans of a `StreamScanner` ring buffer.
+const DEDUP_SAMPLE_TOL_SAMPLES: u64 = 4 * (OHFD_BASEBAND_FS_HZ as u64);
+/// Upper retention bound for entries belonging to a different/expired SSRC scanner.
+const DEDUP_MAX_STALE_SCANNER_SEC: f64 = 3600.0;
+
+static NEXT_SCANNER_ID: AtomicU64 = AtomicU64::new(1);
 /// Covers one SondeHub `curl` timeout (15 s) + one APRS-IS connect timeout (10 s) + margin.
 const IGATE_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle duration after which auto-locked RTP SSRC unlocks to follow a `radiod` restart.
@@ -534,8 +541,20 @@ fn ohfd_payload_to_json(payload: &OhfdPayload) -> (u8, Value) {
     }
 }
 
+struct DedupEntry {
+    full_call: String,
+    seq: u8,
+    tier: OhfdTier,
+    carrier_hz: f64,
+    wall_ts: Instant,
+    /// Optional `(scanner_id, abs_start_sample)` pinning this decode to its physical position in
+    /// the originating `StreamScanner` ring buffer so stalled/slow streams can never re-emit the
+    /// exact same audio samples after `DEDUP_TTL_SEC` expires.
+    ring_pos: Option<(u64, u64)>,
+}
+
 struct DedupCache {
-    seen: Vec<(String, u8, OhfdTier, f64, Instant)>,
+    seen: Vec<DedupEntry>,
 }
 
 impl DedupCache {
@@ -550,19 +569,50 @@ impl DedupCache {
         tier: OhfdTier,
         carrier_hz: f64,
         now: Instant,
+        ring_ctx: Option<(u64, u64, u64)>,
     ) -> bool {
         let ttl = Duration::from_secs_f64(DEDUP_TTL_SEC);
-        self.seen.retain(|entry| now.duration_since(entry.4) <= ttl);
+        let max_stale = Duration::from_secs_f64(DEDUP_MAX_STALE_SCANNER_SEC);
+        self.seen.retain(|entry| {
+            let elapsed = now.saturating_duration_since(entry.wall_ts);
+            if elapsed <= ttl {
+                return true;
+            }
+            match (entry.ring_pos, ring_ctx) {
+                (Some((e_sid, e_abs)), Some((cur_sid, cur_win_start, _))) if e_sid == cur_sid => {
+                    e_abs.saturating_add(DEDUP_SAMPLE_TOL_SAMPLES) >= cur_win_start
+                }
+                (Some(_), _) => elapsed <= max_stale,
+                (None, _) => false,
+            }
+        });
         if self.seen.iter().any(|e| {
-            e.0 == full_call
-                && e.1 == seq
-                && e.2 == tier
-                && (e.3 - carrier_hz).abs() <= DEDUP_FREQ_TOL_HZ
+            if e.full_call != full_call
+                || e.seq != seq
+                || e.tier != tier
+                || (e.carrier_hz - carrier_hz).abs() > DEDUP_FREQ_TOL_HZ
+            {
+                return false;
+            }
+            let same_ring_burst = match (e.ring_pos, ring_ctx) {
+                (Some((e_sid, e_abs)), Some((cur_sid, _, cur_abs))) if e_sid == cur_sid => {
+                    e_abs.abs_diff(cur_abs) <= DEDUP_SAMPLE_TOL_SAMPLES
+                }
+                _ => false,
+            };
+            let within_ttl = now.saturating_duration_since(e.wall_ts) <= ttl;
+            same_ring_burst || within_ttl
         }) {
             return false;
         }
-        self.seen
-            .push((full_call.to_owned(), seq, tier, carrier_hz, now));
+        self.seen.push(DedupEntry {
+            full_call: full_call.to_owned(),
+            seq,
+            tier,
+            carrier_hz,
+            wall_ts: now,
+            ring_pos: ring_ctx.map(|(sid, _, abs_s)| (sid, abs_s)),
+        });
         true
     }
 }
@@ -589,6 +639,7 @@ impl OutputPipeline {
         window_end: Option<SystemTime>,
         window_sec: f64,
         deduplicate: bool,
+        ring_ctx: Option<(u64, u64, u64)>,
     ) {
         let carrier_hz = self.center_hz + res.carrier_offset_hz;
         let dedup_freq_hz = self.dial_hz.map_or(carrier_hz, |d| d + carrier_hz);
@@ -600,6 +651,7 @@ impl OutputPipeline {
                 res.tier,
                 dedup_freq_hz,
                 Instant::now(),
+                ring_ctx,
             )
         {
             return;
@@ -713,7 +765,9 @@ fn append_daily_jsonl(dir: &Path, now: SystemTime, line: &str) {
 }
 
 struct StreamScanner {
+    scanner_id: u64,
     ring: VecDeque<Complex64>,
+    total_ring_samples: u64,
     ring_cap: usize,
     scan_every_samples: usize,
     since_scan: usize,
@@ -727,7 +781,9 @@ impl StreamScanner {
         let scan_every_samples =
             ((scan_interval_sec.clamp(2.0, 120.0)) * OHFD_BASEBAND_FS_HZ).round() as usize;
         Self {
+            scanner_id: NEXT_SCANNER_ID.fetch_add(1, Ordering::Relaxed),
             ring: VecDeque::with_capacity(ring_cap + 2048),
+            total_ring_samples: 0,
             ring_cap,
             scan_every_samples,
             since_scan: 0,
@@ -742,6 +798,7 @@ impl StreamScanner {
             }
             self.ring.push_back(s);
         }
+        self.total_ring_samples = self.total_ring_samples.saturating_add(bb.len() as u64);
         self.since_scan += bb.len();
     }
 
@@ -767,6 +824,9 @@ impl StreamScanner {
 
     fn reset(&mut self) {
         self.ring.clear();
+        self.total_ring_samples = self
+            .total_ring_samples
+            .saturating_add(self.ring_cap as u64);
         self.since_scan = 0;
     }
 
@@ -800,9 +860,22 @@ impl StreamScanner {
 
         let buf: Vec<Complex64> = self.ring.iter().copied().collect();
         let window_sec = (buf.len() as f64) / OHFD_BASEBAND_FS_HZ;
+        let window_start_sample = self.total_ring_samples.saturating_sub(buf.len() as u64);
         let results = decode_ohfd_baseband(&buf, &scan_cfg);
         for res in &results {
-            out.emit(res, Some(window_end), window_sec, true);
+            let start_off_samples = if res.start_sec.is_finite() {
+                (res.start_sec.clamp(0.0, window_sec) * OHFD_BASEBAND_FS_HZ).round() as u64
+            } else {
+                0
+            };
+            let frame_abs_sample = window_start_sample.saturating_add(start_off_samples);
+            out.emit(
+                res,
+                Some(window_end),
+                window_sec,
+                true,
+                Some((self.scanner_id, window_start_sample, frame_abs_sample)),
+            );
         }
     }
 }
@@ -816,7 +889,7 @@ fn run_wav_mode(path: &Path, rx_cfg: &OhfdRxConfig, out: &mut OutputPipeline) ->
     let window_sec = (bb.len() as f64) / OHFD_BASEBAND_FS_HZ;
     let results = decode_ohfd_baseband(&bb, rx_cfg);
     for res in &results {
-        out.emit(res, None, window_sec, false);
+        out.emit(res, None, window_sec, false, None);
     }
     Ok(())
 }
@@ -3717,11 +3790,43 @@ mod tests {
     fn dedup_cache_suppresses_repeat_within_3hz_and_allows_distinct_seq_or_freq() {
         let mut cache = DedupCache::new();
         let t0 = Instant::now();
-        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2600.0, t0));
-        assert!(!cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2601.8, t0));
-        assert!(cache.is_new("NT7S", 2, OhfdTier::Ohfd30, 2600.0, t0));
-        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd60, 2600.0, t0));
-        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2610.0, t0));
+        let abs0 = (102.1 * OHFD_BASEBAND_FS_HZ).round() as u64;
+        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2600.0, t0, Some((1, 0, abs0))));
+        assert!(!cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2601.8, t0, Some((1, 0, abs0 + 40))));
+        assert!(cache.is_new("NT7S", 2, OhfdTier::Ohfd30, 2600.0, t0, Some((1, 0, abs0))));
+        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd60, 2600.0, t0, Some((1, 0, abs0))));
+        assert!(cache.is_new("NT7S", 1, OhfdTier::Ohfd30, 2610.0, t0, Some((1, 0, abs0))));
+
+        // Another SSRC scanner (scanner_id=2) advancing past abs0 must NOT evict scanner 1's entry.
+        let t_later = t0 + Duration::from_secs(200);
+        assert!(cache.is_new(
+            "W1AW",
+            0,
+            OhfdTier::Ohfd30,
+            7_046_600.0,
+            t_later,
+            Some((2, 500_000, 520_000))
+        ));
+        // Scanner 1 re-scanning the exact same burst after >180 s wall-clock while still in ring
+        // (window_start = 66_400 <= abs0) MUST still be suppressed!
+        assert!(!cache.is_new(
+            "NT7S",
+            1,
+            OhfdTier::Ohfd30,
+            2600.0,
+            t_later,
+            Some((1, 66_400, abs0))
+        ));
+        // Once scanner 1's ring advances past abs0 + tol AND wall-clock > TTL, a new burst passes.
+        let new_win = abs0 + DEDUP_SAMPLE_TOL_SAMPLES + 10_000;
+        assert!(cache.is_new(
+            "NT7S",
+            1,
+            OhfdTier::Ohfd30,
+            2600.0,
+            t_later,
+            Some((1, new_win, new_win + 40_000))
+        ));
     }
 
     #[test]
