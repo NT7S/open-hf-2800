@@ -326,6 +326,23 @@ Inside `ohf-qso` (prompt shows your live gear & TX slot, e.g. `qso [N1 @1700Hz]>
 - **APRS-IS passcode.** Set `OHF_APRS_PASSCODE` in the environment of `ohf-modemd` itself; `--aprs-passcode` also works but is visible in `ps`. For systemd, add `OHF_APRS_PASSCODE=<code>` to `/etc/open-hf-2800/modemd.env` (keep it `chmod 600`). When the GUI or TUI starts the daemon, set the variable in the environment that launches the GUI/TUI. The passcode is never written to `config.toml` or the logs.
 - **Status.** The daemon reports whether it has a passcode and why a requested sink is paused in `LINK_STATUS`; `ohf-gui` shows it under **Setup → iGate / Fan-Out** and `ohf-tui` with `/igate status`.
 
+### I. Always-On ACDS Responder (`--responder`) & External Plugins (`v0.8.0+`)
+- **Automated Responder & BBS Foundation:** Pass `--responder` (automatically enables `--unattended`; disable explicitly with `--no-responder`) with a live CAT driver (`rigctld`, `flrig`, `civ`, or `kenwood`) to answer inbound L2 `CONNECT`s automatically with a 1-line greeting and built-in commands:
+  - `HELP` / `INFO` (lists commands, station grid, band/mode, gear, remaining time)
+  - `WX` / `PROP` (cached `ohfd.org/api/v1/space-weather` indices + optional local sensor text file via `--responder-wx-file <PATH>`)
+  - `QSL` (renders and sends a personalized ~1.8 KiB SVG QSL card stamped with peer callsign, UTC, band, peak gear, SNR & EVM over `StreamId::File`)
+  - `TEST [size]` (incompressible PRNG speedtest file clamped automatically by current link gear — `G0/N0` ≤ 1 KiB, `G1/N1/N1H/N2` ≤ 4 KiB, `N2H/N3–N5/G1H` ≤ 10 KiB, `G2` ≤ 16 KiB, `G3` ≤ 25 KiB, `G4+` ≤ 50 KiB)
+  - `BOARD [N]` / `POST <msg>` (persistent atomic JSONL guestbook in `<data_dir>/responder_board.jsonl`, 200-char max, base-callsign rate-limited)
+  - `LIST` / `GET <file>` (sandboxed read-only file server over `<data_dir>/responder_files/`, symlink-refused, capped by mode file limit)
+  - `BYE` / `73` (sends farewell + session summary and disconnects cleanly)
+- **CLI Flags & Safeguards:**
+  - `--responder-note <TEXT>` — optional rig/antenna description included in `QSL` cards and directory heartbeats.
+  - `--responder-max-wide-sec <SEC>` (default `600`, `60..=7200`), `--responder-max-narrow-sec <SEC>` (default `900`, `60..=7200`), and `--responder-idle-sec <SEC>` (default `60`, `15..=600`; refreshed only by `Chat` stream activity or active outbound responder TX).
+  - Per-callsign cooldown (`30 s` default, normalized by base callsign across `-SSID` suffixes) prevents back-to-back channel hogging; outbound `CONNECT`s never trigger responder auto-greetings.
+  - `--responder-schedule "<HH:MM=target,...>"` (e.g., `"03:00=80m ACDS,14:00=20m ACDS"`): idle-only UTC CAT band scheduler. Every slot is validated at startup and before every QSY against the active profile's unattended ACDS policy (plus live CAT presence and 100 Hz CAT readback confirmation); forbidden frequencies/presets are refused without moving the dial.
+  - `--responder-nodes-url <URL>` (off by default; set to `https://ohf2800.org` to publish opt-in 10-minute presence heartbeats to **[ohf2800.org/nodes](https://ohf2800.org/nodes)**). Optional `OHF_NODES_TOKEN` (falling back to `OHF_DIRECTORY_TOKEN`) is passed to `curl` via stdin (`-K -`) and never written to config or logs.
+- **External JSON-over-stdio Plugins (`<data_dir>/responder_plugins.toml`):** Register custom commands (such as a local LLM `ASK` oracle or custom AI-art `QSL` generator) with zero recompilation — `ohf-modemd` executes the binary directly (no shell), enforces a wall-clock timeout and process-group kill, truncates chat replies cleanly on UTF-8 boundaries, and confines any returned `file_path` inside `allowed_file_dir`. See **[docs/26-v0.8-acds-responder-and-bbs-spec.md](26-v0.8-acds-responder-and-bbs-spec.md)** for the full plugin schema.
+
 ---
 
 ## 6. Recommended Operating Frequencies & Regional Bandplan Profiles
@@ -355,6 +372,19 @@ Global **Narrow+OHFD** calling presets are kept clear of every Wide default so w
 | **4m** | **`70.2750`** *(UK)* | — | — | `70.2700` *(uk-rsgb)* | UK 4m MGM CoA (clear of `70.154` FT8); `uk-rsgb` profile only. |
 
 *Note:* The **`unrestricted`** profile (`wide_max_bw_hz = 2800`) includes all global Narrow+OHFD presets above plus `1.8450`, both `3.5810` & `3.6350` (80m), `5.3570` (60m), both `7.0580` & `7.0880` (40m), `14.1450`, `18.0950`, `21.1650`, `24.9080`, `28.1100`, and `50.3300` MHz.
+
+#### Regional Unattended ACDS Presets (`v0.8.0+`)
+
+Tagged with an **`ACDS`** badge in the QSY preset dropdowns (`ohf-gui` and `ohf-tui`) and valid targets for `--responder-schedule`:
+
+| Band | `us-fcc` | `iaru-r2` (Canada / Americas) | `iaru-r1` & `uk-rsgb` (EU / UK) | `iaru-r3` | Mode |
+| :---: | :---: | :---: | :---: | :---: | :--- |
+| **20m** | **`14.1070`** (`20m ACDS`) | **`14.1070`** (`20m ACDS`) | **`14.1070`** (`20m ACDS`) | **`14.1070`** (`20m ACDS`) | Wide (`OHF2800`) — global 20m ACDS channel |
+| **30m** | **`10.1420`** (`30m N-ACDS`) | **`10.1420`** (`30m N-ACDS`) | *(omitted)* | *(omitted)* | Narrow (`OHF500`) — US, R2 & `unrestricted` only |
+| **80m** | **`3.5950`** (`80m ACDS`, Wide) | **`3.5950`** (`80m N-ACDS`, Narrow)<br>**`3.6050`** (`80m ACDS`, Wide) | **`3.5950`** (`80m N-ACDS`, Narrow)<br>**`3.6050`** (`80m ACDS`, Wide) | **`3.5950`** (`80m N-ACDS`, Narrow) | Regional — honors US `3.600` phone edge vs. R1/R2 `3.600–3.620` Wide ACDS |
+| **40m** | *(optional `7.1010`)* | *(optional `7.1010`)* | *(optional `7.0502` W / `7.0480` N)* | *(optional `7.0480` N)* | Tight Winlink-shared segments |
+
+*Operators outside the US remain responsible for national automated-station licensing rules (e.g., Germany/BNetzA automated-station permits, UK Ofcom unattended power/conditions, Canada ISED RBR-4).*
 
 ---
 

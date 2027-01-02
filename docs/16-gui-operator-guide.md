@@ -127,6 +127,12 @@ On first launch, `ohf-gui` opens directly to the **Setup & Calibration** tab and
 - **Physics + Compiled GBDT + Live Spots:** Combines geodesic path geometry, solar zenith/grey-line elevation, F2 MUF & D-layer absorption, auroral Kp drag, a pure-Rust compiled GBDT (`prop-gbdt-v1`, predicting band-open probability and expected SNR), and Bayesian fusion with your live local `SPOT_RX` and `OHFD` heard history from the last 45 minutes.
 - **Offline-First Solar Indices:** Defaults cleanly offline (`SFI 145`, `Kp 2.0`), with an optional **Refresh NOAA Solar** button (`/solar refresh`) to pull live `SFI`/`Kp`/`A` from NOAA SWPC or `/solar set <sfi> <kp>` for manual overrides. Each band row shows Open %, Expected SNR, recommended Wide/Narrow/OHFD gear, evidence badge (`Live target`, `Corridor`, `Band active`, or `Physics+ML`), and a one-click **Tune** button (CAT QSY to the calling preset, plus Wide/Narrow sync when *Auto-narrow on preset* is enabled; disabled during TX and never transmits).
 
+### ACDS Responder & Live Nodes Directory (`v0.8.0+`, Native `ohf-modemd` Only)
+- **One-Checkbox Always-On Responder (Setup → Step 1):** Tick **Enable ACDS Responder (auto-enables Unattended / Part 97 § 97.221)** to let your station automatically answer inbound `OHF2800`/`OHF500` connections and serve `HELP`, `WX`, personalized SVG `QSL` cards, gear-capped `TEST` speedtests, persistent `BOARD`/`POST` guestbook, `LIST`/`GET` files, `BYE`, and optional `<data_dir>/responder_plugins.toml` plugins.
+- **Live ACDS Compliance Badge:** Shows real-time verification of your current dial frequency, mode, and CAT status against your active regional bandplan profile (`ACDS WIDE OK`, `ACDS NARROW OK`, `NARROW ONLY HERE`, `OUTSIDE ACDS`, or `CAT REQUIRED`), plus a reminder that EU/UK/Canadian operators remain responsible for national unattended-station licensing rules.
+- **Configurable Limits & UTC Band Schedule:** Configure Wide session cap (default `600 s`), Narrow session cap (default `900 s`), idle timeout (default `60 s`), station note, and an optional idle-only **UTC schedule** (e.g., `03:00=80m ACDS,14:00=20m ACDS`) validated live against your active profile's unattended ACDS rules before saving.
+- **Opt-In Live Nodes Directory:** Leave **Nodes directory** blank to stay private, or click **Use ohf2800.org** to publish 10-minute presence heartbeats to **[ohf2800.org/nodes](https://ohf2800.org/nodes)** (optional token via `OHF_NODES_TOKEN`).
+
 ### Step 2 — USB-DATA Audio Interfaces, BUSY Sensitivity & TX Gain
 - Click **Refresh Devices** if you plugged your rig in after opening the app.
 - Pick your radio's input and output from the **RX Audio Input** and **TX Audio Output** dropdowns (saved by device name and audio API, e.g. `USB Audio CODEC (IC-7300) — ALSA`, so USB re-indexing won't shift your choice), or type a unique name substring in **or type a name**.
@@ -215,6 +221,7 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
 - **Top Session Bar:**
   - **`IDLE` / `CONNECTED` pill** + **`Peer:`** field (automatically fills and locks when another station connects to you, and clears automatically when the link disconnects).
   - **`Heard...` dropdown:** Quick-pick any recently heard callsign.
+  - **`Live Nodes` dropdown (`v0.8.0+`):** Fetches live always-on ACDS responder stations from **[ohf2800.org/nodes](https://ohf2800.org/nodes)** (showing band, dial frequency, `OHF2800`/`OHF500` mode, `IDLE`/`IN QSO`/`OFFLINE` state, commands, and schedule). Clicking any entry permitted by your active regional bandplan profile performs a serialized **1-click QSY & Connect** (enforcing PR #97 narrow-before-QSY / widen-after-QSY ordering, verifying CAT readback before keying `CONNECT`, and blocking out-of-band, phone, or keep-out entries).
   - **Initial Gear dropdown (`G0`–`G7`, `N1`–`N3`):** Starting gear for `CONNECT` or `Send CQ` (stays on legacy-decodable gears so every station can hear your initial call; once connected, ACM automatically climbs up to `G7` in Wide or `N5` in 500 Hz Narrow with Phase B peers, and drops down to `G0` as SNR falls).
   - **`Connect` / `Disconnect` / `Abort` buttons:** Opens a 1-RTT L2 link, gracefully closes the session (sending an automatic § 97.119 EOT ID — plus raised-cosine audio CW ID at 18 WPM / 750 Hz when **CW ID (EOT / 10m)** is enabled in Setup), or immediately cancels any active TX / connect / retry loop via the red **`Abort`** button (also available in the Top HUD).
   - **One-Click CQ Connect:** Incoming `CQ` / datagram rows in the Chat pane include an inline **`Connect <CALL>`** button when `IDLE` so you can answer a CQ in one click without re-typing the callsign.
@@ -233,7 +240,7 @@ Built for full keyboard-to-keyboard conversations and resumable file transfers o
   - **Paste path / Drag-and-drop:** You can also paste a path (`file://` prefixes stripped automatically) or drop a file directly onto the window (on X11, Windows, and macOS; on Wayland/Hyprland use **Choose & Send File...**).
   - **Abort Active Transfer:** Click the red **`Abort`** button on any active outgoing (`TX`) or incoming (`RX`) file card to cancel that file transfer and notify the peer without dropping your connected chat QSO.
   - **Always-On Auto-Inbox:** Incoming files save automatically without any action by the receiver, verify **`SHA-256 PASS`**, and automatically resume (`STREAM_RESUME`) if propagation drops and you reconnect.
-  - **Opening Received Files:** **Double-click** anywhere on a completed transfer card (or click its **`Open`** button) to open the file in your system default app, or click **`Open Inbox`** at the top right to browse your inbox folder.
+  - **Opening Received Files:** **Single-click** the **`Open`** button on any completed transfer card (emerald-highlighted for received QSL cards — or **double-click** anywhere on the card) to open the file in your system default app, or click **`Open Inbox`** at the top right to browse your inbox folder.
 
 ### Tab 2 — `Rapid QSO (4-Slot)` (Zero-Handshake POTA / SOTA / Contest & Beacons)
 Built for fast connectionless exchanges (`StreamID.QSO`) and propagation micro-beacons without session overhead or FT8's 15-second clock grid. For step-by-step **Activator** and **Hunter** 2-turn Quick-ACK flowcharts, Hunter 60 s queue standby, Field `Auto-CQ`, `TU + Next` pileup tail-ending, and dupe/rover rules, see **[docs/25-pota-sota-rapid-qso-guide.md](25-pota-sota-rapid-qso-guide.md)**.
@@ -381,7 +388,7 @@ ohf-tui --local --profile ic705 --fps 15 --no-rf-deck
 
 `ohf-tui` uses a clean two-mode bottom bar (**`[NORMAL]`** for navigation/hotkeys, **`[INPUT]`** for typing) so you never accidentally transmit while switching tabs:
 
-1. **Tune & check the channel:** Press `/` and type `/qsy 20m` (or `/qsy 14.145` / `/qsy -3`), then confirm the top bar shows your dial frequency and the RF Deck (`F2` toggles it) shows a clean RX floor.
+1. **Tune & check the channel:** Press `/` and type `/qsy 20m` (or `/qsy 20m ACDS` / `/qsy 14.145` / `/qsy -3`), then confirm the top bar shows your dial frequency (plus an always-visible **`ACDS`** badge when attached to an active `--responder` daemon) and the RF Deck (`F2` toggles it) shows a clean RX floor.
 2. **Call CQ or connect:**
    - **Call CQ:** Press `/` → `/cq CQ CQ DE NT7S-1 CN85` + `Enter` (or `/autocq start 45 30` for timed Auto-CQ; stops automatically on reply/connect).
    - **Connect directly:** Press `/` → `/connect W7AW` (or `/c W7AW G2`) + `Enter`. The top status bar switches to `CONNECTED -> W7AW · G4 (5400 bps)`.
