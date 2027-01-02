@@ -6894,6 +6894,7 @@ impl EngineCore {
             ml_acm_model_version: Some(ML_ACM_MODEL_VERSION.to_owned()),
             busy_ml_mode: Some(st.busy_ml_mode.clone()),
             ml_busy_model_version: self.backend.busy_ml_model_version().map(str::to_owned),
+            responder_enabled: false,
         }
     }
 

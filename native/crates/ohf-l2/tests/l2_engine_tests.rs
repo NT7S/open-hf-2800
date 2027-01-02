@@ -2272,7 +2272,10 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
                     "us-fcc" => rule == ohf_proto::UnattendedRule::Wide,
                     _ => false,
                 };
-                if !matches!(band.band.as_str(), "6m" | "4m") && !preset.mode.is_narrow() {
+                if !matches!(band.band.as_str(), "6m" | "4m")
+                    && !preset.mode.is_narrow()
+                    && !preset.acds
+                {
                     let center = preset.dial_hz + 1500;
                     let half = 1250;
                     let lo = center - half;
@@ -2290,6 +2293,31 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
                             );
                         }
                     }
+                }
+                // Dedicated ACDS presets must also pass strict unattended TX policy cleanly
+                if preset.acds {
+                    let u_dec = evaluate_tx_policy_with_profile(
+                        &prof,
+                        true,
+                        TxPolicyInput {
+                            unattended: true,
+                            narrow_locked: preset.mode.is_narrow(),
+                            dial_hz: Some(preset.dial_hz as f64),
+                            has_live_cat: true,
+                            gear,
+                            carrier_hz: preset.carrier_hz.unwrap_or(1500.0),
+                            tx_kind: "data",
+                            stream_id: Some(StreamId::Chat as u8),
+                            is_interrogation_reply: true,
+                        },
+                    );
+                    assert!(
+                        u_dec.allowed && u_dec.advisory.is_none(),
+                        "{pid} ACDS preset '{}' ({} Hz, {:?}) must pass unattended policy cleanly, got: {u_dec:?}",
+                        preset.label,
+                        preset.dial_hz,
+                        preset.mode
+                    );
                 }
             }
         }

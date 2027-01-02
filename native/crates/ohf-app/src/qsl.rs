@@ -1086,6 +1086,7 @@ mod tests {
             ml_acm_model_version: None,
             busy_ml_mode: None,
             ml_busy_model_version: None,
+            responder_enabled: false,
         });
         st
     }

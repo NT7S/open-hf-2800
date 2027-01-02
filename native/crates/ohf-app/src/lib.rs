@@ -9,6 +9,7 @@ pub mod testkit;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod nodes;
 pub mod ohfd_hop;
 pub mod ohfd_seq;
 pub mod parity;
@@ -66,6 +67,11 @@ pub use diagnostics::{
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
     reports_dir, write_diagnostics_bundle, DiagnosticReportInput, DiagnosticsSnapshot,
     ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
+};
+pub use nodes::{
+    evaluate_acds_compliance, fetch_live_nodes, parse_live_nodes_json, validate_live_node_dial,
+    validate_responder_schedule, AcdsComplianceLevel, AcdsComplianceStatus, LiveNodeEntry,
+    LiveNodesSnapshot, DEFAULT_LIVE_NODES_URL,
 };
 pub use ohfd_hop::{
     classify_solar_period, coordinated_utc_slot, coordinated_utc_slot_ms, format_hop_dwell_label,
@@ -252,6 +258,7 @@ mod tests {
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         }
     }
 
@@ -654,6 +661,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -1088,6 +1096,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         };
         st.link_status = Some(ls);
 
@@ -1741,6 +1750,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {
@@ -4995,5 +5005,161 @@ winlink_enabled = true
         }
 
         let _ = std::fs::remove_file(&adif_path);
+    }
+
+    #[test]
+    fn qsy_and_connect_node_enforces_profile_confirms_cat_readback_and_notifies_on_supersede() {
+        use crate::testkit::FakeDaemon;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let make_ctrl = |status_dial: Arc<Mutex<f64>>,
+                         set_freq_returns_stale: Arc<AtomicBool>| {
+            let ctrl = Arc::new(crate::state::AppController::new(
+                ClientConfig::default(),
+                Arc::new(|| {}),
+            ));
+            let mut ls = blank_link_status();
+            ls.cat_live = Some(true);
+            ls.dial_freq_hz = Some(14_145_000.0);
+            ls.narrow_only = false;
+            {
+                let mut st = ctrl.state.lock().unwrap();
+                st.conn_state = crate::state::ConnectionState::Connected {
+                    host: "127.0.0.1".into(),
+                    api_port: 8300,
+                    telemetry_port: 8301,
+                    managed: false,
+                };
+                st.link_status = Some(ls);
+            }
+            let sd = Arc::clone(&status_dial);
+            let stale = Arc::clone(&set_freq_returns_stale);
+            let (conn, log) = FakeDaemon::spawn(move |req| match req["cmd"].as_str().unwrap_or("") {
+                "SET_FREQ" => {
+                    let f = if stale.load(Ordering::SeqCst) {
+                        14_145_000.0
+                    } else {
+                        req["freq_hz"].as_f64().unwrap_or(0.0)
+                    };
+                    serde_json::json!({"ok": true, "freq_hz": f, "source": "cat"})
+                }
+                "STATUS" => {
+                    let cur = *sd.lock().unwrap();
+                    serde_json::json!({
+                        "ok": true,
+                        "event": "LINK_STATUS",
+                        "cat_live": true,
+                        "dial_freq_hz": cur,
+                        "narrow_only": false
+                    })
+                }
+                "SET_NARROW_ONLY" => {
+                    serde_json::json!({"ok": true, "narrow_only": req["enabled"]})
+                }
+                _ => serde_json::json!({"ok": true}),
+            });
+            ctrl.attach_connection_for_test(conn);
+            (ctrl, log)
+        };
+
+        // 1. Disallowed phone (7.200 MHz) and out-of-band (11.000 MHz) dials must be blocked
+        // BEFORE sending SET_FREQ or CONNECT.
+        let dial = Arc::new(Mutex::new(14_107_000.0));
+        let stale = Arc::new(AtomicBool::new(false));
+        let (ctrl, log) = make_ctrl(Arc::clone(&dial), Arc::clone(&stale));
+        ctrl.qsy_and_connect_node("K7PHONE".into(), 7_200_000, false);
+        assert!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Refused QSY & Connect to K7PHONE"),
+            "expected phone-segment refusal notice"
+        );
+        ctrl.qsy_and_connect_node("K7OOB".into(), 11_000_000, false);
+        assert!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Refused QSY & Connect to K7OOB"),
+            "expected out-of-band refusal notice"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            log.lock().unwrap().is_empty(),
+            "disallowed Live Node dials must not send SET_FREQ or CONNECT: {:?}",
+            log.lock().unwrap()
+        );
+
+        // 2. If SET_FREQ reports a mismatched dial (rig stuck on 14.145), CONNECT must abort.
+        stale.store(true, Ordering::SeqCst);
+        ctrl.qsy_and_connect_node("NT7S-10".into(), 14_107_000, false);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "CONNECT"),
+            "CONNECT must abort when SET_FREQ reply does not match requested dial"
+        );
+        assert!(
+            ctrl.state
+                .lock()
+                .unwrap()
+                .last_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("aborted"),
+            "expected abort notice"
+        );
+
+        // 3. If SET_FREQ claims target dial, but post-settle STATUS readback shows old dial,
+        // CONNECT must still abort.
+        log.lock().unwrap().clear();
+        stale.store(false, Ordering::SeqCst);
+        *dial.lock().unwrap() = 14_145_000.0;
+        ctrl.qsy_and_connect_node("NT7S-10".into(), 14_107_000, false);
+        assert!(FakeDaemon::wait_for_cmd(&log, "STATUS").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "CONNECT"),
+            "CONNECT must abort when post-settle CAT STATUS readback disagrees"
+        );
+
+        // 4. When post-settle STATUS confirms target dial, CONNECT succeeds.
+        log.lock().unwrap().clear();
+        *dial.lock().unwrap() = 14_107_000.0;
+        ctrl.qsy_and_connect_node("NT7S-10".into(), 14_107_000, false);
+        assert!(
+            FakeDaemon::wait_for_cmd(&log, "CONNECT").is_some(),
+            "CONNECT must fire once SET_FREQ and post-settle STATUS confirm target dial"
+        );
+
+        // 5. If another QSY supersedes during the 300 ms settle, CONNECT aborts WITH a notice.
+        log.lock().unwrap().clear();
+        ctrl.qsy_and_connect_node("NT7S-10".into(), 14_107_000, false);
+        assert!(FakeDaemon::wait_for_cmd(&log, "SET_FREQ").is_some());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        ctrl.set_freq_hz(14_110_000.0);
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        assert!(
+            !log.lock().unwrap().iter().any(|v| v["cmd"] == "CONNECT"),
+            "superseded QSY & Connect must not send CONNECT"
+        );
+        let notice = ctrl
+            .state
+            .lock()
+            .unwrap()
+            .last_notice
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            notice.contains("cancelled") || notice.contains("14.1100"),
+            "operator must not be left with silent drop, got: {notice}"
+        );
     }
 }

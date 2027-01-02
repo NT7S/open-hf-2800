@@ -55,6 +55,7 @@ struct ApiInner {
     /// `(aprs passcode present, startup notice)` reported by the daemon for the iGate.
     igate_daemon_status: Mutex<(Option<bool>, Option<String>)>,
     ml_telemetry: Mutex<Option<Arc<crate::ml_telemetry::MlTelemetryService>>>,
+    responder: Mutex<Option<Arc<crate::responder::ResponderService>>>,
 }
 
 impl ApiInner {
@@ -94,6 +95,7 @@ impl ApiInner {
             st.ml_telemetry_last_upload_utc = snap.last_upload_utc;
             st.ml_telemetry_last_error = snap.last_error;
         }
+        st.responder_enabled = self.responder.lock().unwrap().is_some();
         st
     }
     fn broadcast(&self, msg: &JsonValue) {
@@ -141,7 +143,7 @@ impl ApiInner {
             .map(|h| (h.seq, h.state.as_str(), h.utc.as_str()))
             .collect();
         format!(
-            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}",
+            "{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{:?}|{:?}|{}|{}|{}|{:?}|{:?}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}",
             st.dial_freq_hz,
             st.channel_busy,
             st.ignore_busy,
@@ -214,6 +216,7 @@ impl ApiInner {
             st.acm_mode,
             st.busy_ml_mode,
             st.ml_busy_model_version,
+            st.responder_enabled,
         )
     }
 
@@ -1747,6 +1750,21 @@ impl ApiInner {
                 self.broadcast_status(None);
                 json!({"ok": true, "cmd": cmd, "aborted": true})
             }
+            "RESPONDER_STATUS" => {
+                let svc_opt = self.responder.lock().unwrap().clone();
+                if let Some(svc) = svc_opt {
+                    let mut obj = svc.status_json().as_object().cloned().unwrap_or_default();
+                    obj.insert("ok".into(), json!(true));
+                    obj.insert("cmd".into(), json!(cmd));
+                    JsonValue::Object(obj)
+                } else {
+                    json!({
+                        "ok": true,
+                        "cmd": cmd,
+                        "enabled": false,
+                    })
+                }
+            }
             "SHUTDOWN" => {
                 if let Some(ref cb) = self.on_shutdown {
                     let cb_c = Arc::clone(cb);
@@ -1868,6 +1886,7 @@ impl L2ApiServer {
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
             ml_telemetry: Mutex::new(None),
+            responder: Mutex::new(None),
         });
 
         // Chain engine callbacks into API broadcasts
@@ -2195,6 +2214,10 @@ impl L2ApiServer {
         *self.inner.ml_telemetry.lock().unwrap() = Some(ml);
     }
 
+    pub fn set_responder(&self, svc: Arc<crate::responder::ResponderService>) {
+        *self.inner.responder.lock().unwrap() = Some(svc);
+    }
+
     pub fn broadcast_server_event(&self, evt: &ohf_proto::ServerEvent) {
         if let Ok(v) = serde_json::to_value(evt) {
             self.inner.broadcast(&v);
@@ -2384,6 +2407,7 @@ mod tests {
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
             ml_telemetry: Mutex::new(None),
+            responder: Mutex::new(None),
         };
         (api, engine)
     }
@@ -2514,6 +2538,7 @@ mod tests {
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
             ml_telemetry: Mutex::new(None),
+            responder: Mutex::new(None),
         };
         let (sent, dir) = attach_counting_ohfd(&api);
         let call = |v: JsonValue| api.handle_cmd(&v.to_string(), 1);
@@ -3133,6 +3158,7 @@ mod tests {
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
             ml_telemetry: Mutex::new(None),
+            responder: Mutex::new(None),
         };
         // Switch by built-in profile_id
         let r1 = inner.handle_cmd(
@@ -3506,6 +3532,7 @@ mod tests {
             igate: Mutex::new(None),
             igate_daemon_status: Mutex::new((None, None)),
             ml_telemetry: Mutex::new(None),
+            responder: Mutex::new(None),
         };
         let fp0 = ApiInner::status_change_fingerprint(&eng.get_status());
         assert_eq!(eng.get_status().busy_ml_mode.as_deref(), Some("classic"));

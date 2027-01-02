@@ -155,6 +155,10 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, st: &AppState)
     ];
 
     if let Some(l) = ls {
+        if l.responder_enabled {
+            top_spans.push(Span::raw(" "));
+            top_spans.push(badge("ACDS", Color::Black, Color::Green));
+        }
         if l.tx_hold {
             top_spans.push(Span::raw(" "));
             top_spans.push(badge("TX HOLD", Color::Black, Color::Yellow));
@@ -1028,22 +1032,35 @@ fn render_queue_and_logs(
         (None, _, _) => "OFF".into(),
     };
     let active_bp = &st.active_bandplan().profile;
-    let presets: String = active_bp
-        .all_calling_presets()
-        .into_iter()
-        .take(6)
+    let resp_tag = if st
+        .link_status
+        .as_ref()
+        .is_some_and(|l| l.responder_enabled)
+    {
+        " | ACDS:ON"
+    } else {
+        ""
+    };
+    let all_presets = active_bp.all_calling_presets();
+    let mut picked_presets: Vec<String> = all_presets
+        .iter()
+        .filter(|(_, c)| c.acds)
         .map(|(_, c)| {
             let short = ohf_app::calling_preset_short_label(&c.label, c.mode);
             format!("{short}={:.3}", c.dial_hz as f64 / 1e6)
         })
-        .collect::<Vec<_>>()
-        .join(" ");
+        .collect();
+    for (_, c) in all_presets.iter().filter(|(_, c)| !c.acds).take(4) {
+        let short = ohf_app::calling_preset_short_label(&c.label, c.mode);
+        picked_presets.push(format!("{short}={:.3}", c.dial_hz as f64 / 1e6));
+    }
+    let presets: String = picked_presets.join(" ");
     let conflict_warn = st.config.tnc_port_conflict_warning();
     let bar_text = if let Some(ref warn) = conflict_warn {
-        format!("Winlink/Pat: {wl_state} | KISS: {kiss_state} | CONFLICT: {warn}")
+        format!("Winlink/Pat: {wl_state} | KISS: {kiss_state}{resp_tag} | CONFLICT: {warn}")
     } else {
         format!(
-            "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
+            "Winlink/Pat: {wl_state} | KISS: {kiss_state}{resp_tag} | [{}] Presets (f=cycle, b=Beacon): {presets}",
             active_bp.id
         )
     };

@@ -1357,25 +1357,31 @@ impl TuiApp {
                         .as_ref()
                         .and_then(|ls| ls.dial_freq_hz)
                         .unwrap_or(0.0);
-                    let list: Vec<(String, f64, ohf_proto::CallingMode)> = st
+                    let list: Vec<(String, f64, ohf_proto::CallingMode, bool)> = st
                         .active_bandplan()
                         .profile
                         .all_calling_presets()
                         .into_iter()
-                        .map(|(_, c)| (c.label.clone(), c.dial_hz as f64, c.mode))
+                        .map(|(_, c)| (c.label.clone(), c.dial_hz as f64, c.mode, c.acds))
                         .collect();
                     (cur, list)
                 };
                 if !presets.is_empty() {
                     let next_idx = presets
                         .iter()
-                        .position(|(_, hz, _)| (hz - cur_hz).abs() < 500.0)
+                        .position(|(_, hz, _, _)| (hz - cur_hz).abs() < 500.0)
                         .map(|i| (i + 1) % presets.len())
                         .unwrap_or(0);
-                    let (label, hz, mode) = &presets[next_idx];
+                    let (label, hz, mode, is_acds) = &presets[next_idx];
                     self.ctrl.select_calling_preset(*hz, *mode);
                     let short = ohf_app::calling_preset_short_label(label, *mode);
-                    let tag = if mode.is_narrow() {
+                    let tag = if *is_acds {
+                        if mode.is_narrow() {
+                            "ACDS Narrow"
+                        } else {
+                            "ACDS Wide"
+                        }
+                    } else if mode.is_narrow() {
                         "Narrow+OHFD"
                     } else {
                         "Wide"

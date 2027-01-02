@@ -465,6 +465,19 @@ def build_daemon_parser() -> argparse.ArgumentParser:
     p.add_argument("--ml-telemetry-url", default="", help=argparse.SUPPRESS)
     p.add_argument("--acm-mode", default="classic", help=argparse.SUPPRESS)
     p.add_argument("--busy-ml-mode", default="classic", help=argparse.SUPPRESS)
+    # Interactive ACDS Responder (--responder / --no-responder) is implemented in native
+    # `ohf-modemd` only. ohf-gui/ohf-tui always emit --no-responder or --responder* flags, so
+    # accept (and ignore) them here so the Python fallback daemon never exits at startup.
+    p.add_argument("--responder", dest="responder", action="store_true", default=False,
+                   help=argparse.SUPPRESS)
+    p.add_argument("--no-responder", dest="responder", action="store_false")
+    p.add_argument("--responder-note", default="", help=argparse.SUPPRESS)
+    p.add_argument("--responder-max-wide-sec", type=int, default=600, help=argparse.SUPPRESS)
+    p.add_argument("--responder-max-narrow-sec", type=int, default=900, help=argparse.SUPPRESS)
+    p.add_argument("--responder-idle-sec", type=int, default=60, help=argparse.SUPPRESS)
+    p.add_argument("--responder-schedule", default="", help=argparse.SUPPRESS)
+    p.add_argument("--responder-nodes-url", default="", help=argparse.SUPPRESS)
+    p.add_argument("--responder-wx-file", default="", help=argparse.SUPPRESS)
     return p
 
 

@@ -103,6 +103,9 @@ pub const CALLING_BAND_PRESETS: [(&str, f64); 4] = [
 pub fn calling_preset_short_label(label: &str, mode: ohf_proto::CallingMode) -> String {
     let trimmed = label.trim();
     let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("acds") {
+        return trimmed.to_owned();
+    }
     if mode.is_narrow() {
         if lower.ends_with(" n") || lower.ends_with(" narrow") {
             let base = trimmed

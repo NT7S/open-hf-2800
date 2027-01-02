@@ -1,6 +1,7 @@
 //! Main operator GUI layout: Top RF/Link HUD, Chat & Files, Rapid QSO (4-Slot), Winlink Bridge & Setup Wizard.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -158,6 +159,11 @@ pub struct OhfGuiApp {
     log_render_stats: bool,
     stats_window_start: std::time::Instant,
     stats_window_frames: u64,
+    // Live ACDS Responder Nodes directory cache (`https://ohf2800.org/api/v1/nodes`)
+    live_nodes: Arc<Mutex<ohf_app::LiveNodesSnapshot>>,
+    live_nodes_loading: Arc<AtomicBool>,
+    live_nodes_fetched_at: Option<std::time::Instant>,
+    live_nodes_last_url: String,
 }
 
 /// fix11: does the Setup "Auto-expire pending TX" value differ from what the running daemon reports?
@@ -335,6 +341,10 @@ impl OhfGuiApp {
             log_render_stats: std::env::var_os("OHF_GUI_LOG_STATS").is_some(),
             stats_window_start: std::time::Instant::now(),
             stats_window_frames: 0,
+            live_nodes: Arc::new(Mutex::new(ohf_app::LiveNodesSnapshot::default())),
+            live_nodes_loading: Arc::new(AtomicBool::new(false)),
+            live_nodes_fetched_at: None,
+            live_nodes_last_url: String::new(),
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -351,18 +361,91 @@ impl OhfGuiApp {
         app
     }
 
+    fn trigger_live_nodes_refresh(&mut self, force: bool, ctx: &egui::Context) {
+        let base_url = {
+            let st = self.ctrl.state.lock().unwrap();
+            let u = st.config.responder_nodes_url.trim().to_owned();
+            if u.is_empty() {
+                ohf_app::DEFAULT_LIVE_NODES_URL.to_owned()
+            } else {
+                u
+            }
+        };
+        let url_changed = self.live_nodes_last_url != base_url;
+        let had_error = self.live_nodes.lock().unwrap().error.is_some();
+        if !force && !url_changed && !had_error {
+            if let Some(prev) = self.live_nodes_fetched_at {
+                if prev.elapsed() < std::time::Duration::from_secs(30) {
+                    return;
+                }
+            }
+        }
+        if self
+            .live_nodes_loading
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        self.live_nodes_last_url = base_url.clone();
+        self.live_nodes_fetched_at = Some(std::time::Instant::now());
+        {
+            let mut g = self.live_nodes.lock().unwrap();
+            g.error = None;
+            if url_changed {
+                g.nodes.clear();
+                g.online = 0;
+                g.idle = 0;
+                g.in_qso = 0;
+                g.fetched_utc = None;
+            }
+        }
+        let slot = Arc::clone(&self.live_nodes);
+        let loading = Arc::clone(&self.live_nodes_loading);
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            match ohf_app::fetch_live_nodes(&base_url) {
+                Ok(snap) => {
+                    *slot.lock().unwrap() = snap;
+                }
+                Err(err) => {
+                    let mut g = slot.lock().unwrap();
+                    g.nodes.clear();
+                    g.online = 0;
+                    g.idle = 0;
+                    g.in_qso = 0;
+                    g.fetched_utc = None;
+                    g.error = Some(err);
+                }
+            }
+            loading.store(false, Ordering::SeqCst);
+            ctx_c.request_repaint();
+        });
+    }
+
     /// True when all Setup tab inputs pass validation (shared between Setup Save buttons and
     /// top-HUD Start/Retry so invalid Setup drafts are never persisted to `client.toml`).
     fn is_setup_valid(&self) -> bool {
-        let (ml_telem_url_ok, ohfd_dir_web_url_ok) = {
+        let (ml_telem_url_ok, ohfd_dir_web_url_ok, resp_nodes_url_ok, resp_sched_ok) = {
             let st = self.ctrl.state.lock().unwrap();
             let cfg = &st.config;
+            let active_prof = &st.active_bandplan().profile;
             (
                 cfg.ml_telemetry_url.trim().is_empty()
                     || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url),
                 !cfg.ohfd_directory_enabled
                     || cfg.ohfd_directory_web_url.trim().is_empty()
                     || ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url),
+                !cfg.responder_enabled
+                    || cfg.responder_nodes_url.trim().is_empty()
+                    || ohf_app::config::is_valid_ml_telemetry_url(&cfg.responder_nodes_url),
+                !cfg.responder_enabled
+                    || ohf_app::validate_responder_schedule(
+                        &cfg.responder_schedule,
+                        active_prof,
+                        cfg.narrow_only,
+                    )
+                    .is_ok(),
             )
         };
         self.tx_expire_err.is_none()
@@ -371,6 +454,8 @@ impl OhfGuiApp {
             && self.aprs_port_err.is_none()
             && ml_telem_url_ok
             && ohfd_dir_web_url_ok
+            && resp_nodes_url_ok
+            && resp_sched_ok
     }
 
     /// Persist `first_run_complete = true` from a HUD Start/Retry click only when Setup inputs
@@ -536,6 +621,18 @@ impl OhfGuiApp {
 
                 ui.separator();
 
+                if link_status.as_ref().is_some_and(|s| s.responder_enabled) {
+                    pill(
+                        ui,
+                        "ACDS",
+                        Color32::from_rgb(18, 92, 76),
+                        Color32::from_rgb(175, 255, 225),
+                    )
+                    .on_hover_text(
+                        "Interactive ACDS Responder (--responder) is active on this daemon",
+                    );
+                }
+
                 let top_cat = link_status.as_ref().map(CatStatus::from);
                 let cat_live = top_cat.as_ref().and_then(|c| c.live) == Some(true);
                 let calibrating_tx = link_status.as_ref().map(|s| s.calibrating_tx).unwrap_or(false);
@@ -635,7 +732,7 @@ impl OhfGuiApp {
                     .on_hover_text(preset_tip);
                 } else {
                     egui::ComboBox::from_id_salt("qsy_band_pick")
-                        .width(80.0)
+                        .width(96.0)
                         .selected_text(cur_band)
                         .show_ui(ui, |ui| {
                             ui.label(
@@ -655,20 +752,34 @@ impl OhfGuiApp {
                                     .unwrap_or(false);
                                 let short_label =
                                     ohf_app::calling_preset_short_label(&preset.label, preset.mode);
-                                let mode_badge = ohf_app::calling_preset_mode_badge(
-                                    preset.mode,
-                                    active_bandplan.rules.wide_max_bw_hz,
-                                );
-                                let badge_color = if preset.mode.is_narrow() {
+                                let mode_badge = if preset.acds {
+                                    if preset.mode.is_narrow() {
+                                        "ACDS Narrow".to_owned()
+                                    } else {
+                                        "ACDS Wide".to_owned()
+                                    }
+                                } else {
+                                    ohf_app::calling_preset_mode_badge(
+                                        preset.mode,
+                                        active_bandplan.rules.wide_max_bw_hz,
+                                    )
+                                };
+                                let badge_color = if preset.acds {
+                                    if preset.mode.is_narrow() {
+                                        Color32::from_rgb(165, 240, 175)
+                                    } else {
+                                        Color32::from_rgb(105, 235, 200)
+                                    }
+                                } else if preset.mode.is_narrow() {
                                     Color32::from_rgb(255, 205, 110)
                                 } else {
                                     Color32::from_rgb(130, 205, 255)
                                 };
                                 let row_txt = if preset.note.is_empty() {
-                                    format!("{short_label:<8}  {:>7.4} MHz  [{mode_badge:<11}]", mhz)
+                                    format!("{short_label:<10}  {:>7.4} MHz  [{mode_badge:<11}]", mhz)
                                 } else {
                                     format!(
-                                        "{short_label:<8}  {:>7.4} MHz  [{mode_badge:<11}]  ({})",
+                                        "{short_label:<10}  {:>7.4} MHz  [{mode_badge:<11}]  ({})",
                                         mhz, preset.note
                                     )
                                 };
@@ -1401,6 +1512,201 @@ impl OhfGuiApp {
                         }
                     });
             }
+            if !is_conn {
+                let nodes_snap = self.live_nodes.lock().unwrap().clone();
+                let nodes_busy = self.live_nodes_loading.load(Ordering::Relaxed);
+                let nodes_label = if nodes_snap.online > 0 {
+                    format!("Live Nodes ({})", nodes_snap.online)
+                } else {
+                    "Live Nodes".to_owned()
+                };
+                let active_dir_host = self
+                    .live_nodes_last_url
+                    .trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ohf2800.org")
+                    .to_owned();
+                let (active_prof, enforce_bp, narrow_locked) = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    (
+                        st.active_bandplan().profile.clone(),
+                        st.link_status
+                            .as_ref()
+                            .map(|ls| ls.enforce_bandplan)
+                            .unwrap_or(st.config.enforce_bandplan),
+                        st.link_status
+                            .as_ref()
+                            .is_some_and(|ls| ls.narrow_locked)
+                            || st.config.narrow_only,
+                    )
+                };
+                let can_qsy_connect = daemon_connected && fast_qso_in_flight.is_none();
+                let mut picked_node: Option<ohf_app::LiveNodeEntry> = None;
+                let mut want_refresh = false;
+                let mut force_refresh = false;
+                let menu_resp = ui.menu_button(
+                    RichText::new(nodes_label).color(Color32::from_rgb(125, 235, 195)),
+                    |ui| {
+                        want_refresh = true;
+                        ui.set_min_width(360.0);
+                        ui.set_max_width(540.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("Live ACDS Responders ({active_dir_host})"))
+                                    .strong()
+                                    .size(11.5),
+                            );
+                            if ui
+                                .add_enabled(!nodes_busy, egui::Button::new("Refresh").small())
+                                .clicked()
+                            {
+                                force_refresh = true;
+                            }
+                        });
+                        if !can_qsy_connect {
+                            ui.label(
+                                RichText::new(if !daemon_connected {
+                                    "Modem offline — start/connect daemon to QSY & Connect."
+                                } else {
+                                    "Fast-QSO TX in progress — wait before QSY & Connect."
+                                })
+                                .size(10.5)
+                                .color(Color32::from_rgb(245, 185, 110)),
+                            );
+                        }
+                        if let Some(ref err) = nodes_snap.error {
+                            let short_err: String = err.chars().take(120).collect();
+                            ui.label(
+                                RichText::new(short_err)
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(245, 175, 100)),
+                            );
+                        }
+                        ui.separator();
+                        if nodes_snap.nodes.is_empty() {
+                            ui.label(
+                                RichText::new(if nodes_busy {
+                                    "Fetching live ACDS nodes..."
+                                } else if nodes_snap.error.is_some() {
+                                    "Click Refresh to retry."
+                                } else {
+                                    "No ACDS responder nodes reported in last 24h."
+                                })
+                                .size(11.0)
+                                .color(Color32::from_rgb(155, 170, 185)),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .id_salt("live_nodes_menu_scroll")
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for n in &nodes_snap.nodes {
+                                        let mhz = n.dial_hz as f64 / 1e6;
+                                        let mode_s = if n.is_narrow() { "OHF500" } else { "OHF2800" };
+                                        let state_s = if !n.online {
+                                            "OFFLINE"
+                                        } else if n.is_in_qso() {
+                                            "IN QSO"
+                                        } else {
+                                            "IDLE"
+                                        };
+                                        let policy_block: Option<String> = if !n.is_narrow()
+                                            && narrow_locked
+                                        {
+                                            Some(
+                                                "Wide (OHF2800) node blocked: Narrow Only lock is enabled in Setup."
+                                                    .into(),
+                                            )
+                                        } else {
+                                            ohf_app::validate_live_node_dial(
+                                                &active_prof,
+                                                enforce_bp,
+                                                n.dial_hz,
+                                                n.is_narrow(),
+                                            )
+                                            .err()
+                                        };
+                                        let col = if policy_block.is_some() || !n.online {
+                                            Color32::from_rgb(145, 155, 168)
+                                        } else if n.is_in_qso() {
+                                            Color32::from_rgb(255, 200, 110)
+                                        } else {
+                                            Color32::from_rgb(120, 240, 185)
+                                        };
+                                        let note_trunc: String =
+                                            n.station_note.chars().take(42).collect();
+                                        let row = format!(
+                                            "{:<9} {:>4} {:>7.4} MHz  {:<7} [{state_s}]  {note_trunc}",
+                                            n.callsign, n.band, mhz, mode_s,
+                                        );
+                                        let tip = if let Some(ref reason) = policy_block {
+                                            format!(
+                                                "Blocked by active bandplan ({}): {reason}",
+                                                active_prof.id
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}QSY to {mhz:.4} MHz ({mode_s}) & Connect to {}\nCmds: {}{}",
+                                                if n.online { "1-click " } else { "Last seen offline — click to " },
+                                                n.callsign,
+                                                n.commands.join(", "),
+                                                if n.schedule_note.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!("\nSchedule: {}", n.schedule_note)
+                                                }
+                                            )
+                                        };
+                                        let clicked = ui
+                                            .add_enabled(
+                                                can_qsy_connect && policy_block.is_none(),
+                                                egui::Button::selectable(
+                                                    false,
+                                                    RichText::new(row)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(col),
+                                                ),
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked();
+                                        if clicked {
+                                            picked_node = Some(n.clone());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        }
+                    },
+                );
+                menu_resp.response.on_hover_text(
+                    "Browse live ACDS Responder nodes from ohf2800.org/nodes and 1-click QSY & Connect",
+                );
+                if force_refresh {
+                    self.trigger_live_nodes_refresh(true, ui.ctx());
+                } else if want_refresh {
+                    self.trigger_live_nodes_refresh(false, ui.ctx());
+                }
+                if let Some(node) = picked_node {
+                    if node.dial_hz > 0 {
+                        self.freq_mhz_input = format!("{:.4}", node.dial_hz as f64 / 1e6);
+                    }
+                    self.connect_peer_input = node.callsign.clone();
+                    self.connect_gear = if node.is_narrow() {
+                        "N1".into()
+                    } else {
+                        "G2".into()
+                    };
+                    let narrow = node.is_narrow();
+                    // Serialized QSY + settle + CONNECT on one thread holding qsy_mu.
+                    self.ctrl
+                        .qsy_and_connect_node(node.callsign, node.dial_hz, narrow);
+                }
+            }
             egui::ComboBox::from_id_salt("init_gear")
                 .width(54.0)
                 .selected_text(&self.connect_gear)
@@ -1957,19 +2263,13 @@ impl OhfGuiApp {
                             let ts_label = t.format_timestamp_and_age(now_utc);
                             let ts_hover = t.format_timestamp_tooltip(now_utc);
                             let open_path = if t.done { t.path.as_deref() } else { None };
-                            let card_sense = if open_path.is_some() {
-                                egui::Sense::click()
-                            } else {
-                                egui::Sense::hover()
-                            };
-                            // Register the card background interaction *behind* inner buttons/labels
-                            // via `scope_builder` so `"Open"` / `"Abort"` clicks are never swallowed
-                            // and hover tooltips stay unified without stacking.
+                            // Keep card container hover-only so single-clicking the "Open" / "Abort"
+                            // button is never intercepted or confused with a double-click gesture.
                             let card_resp = ui
                                 .scope_builder(
                                     egui::UiBuilder::new()
                                         .id_salt(("xfer_card", t.id))
-                                        .sense(card_sense),
+                                        .sense(egui::Sense::hover()),
                                     |ui| {
                                         egui::Frame::group(ui.style())
                                             .fill(Color32::from_rgb(18, 24, 34))
@@ -2000,7 +2300,32 @@ impl OhfGuiApp {
                                                     },
                                                     |ui| {
                                                         if let Some(p) = open_path {
-                                                            if ui.small_button("Open").clicked() {
+                                                            let lower = t.name.to_ascii_lowercase();
+                                                            let is_qsl_or_img = lower.contains("qsl")
+                                                                || lower.ends_with(".svg")
+                                                                || lower.ends_with(".png")
+                                                                || lower.ends_with(".jpg")
+                                                                || lower.ends_with(".jpeg")
+                                                                || lower.ends_with(".webp");
+                                                            let open_btn = egui::Button::new(
+                                                                RichText::new("Open")
+                                                                    .small()
+                                                                    .strong()
+                                                                    .color(Color32::WHITE),
+                                                            )
+                                                            .small()
+                                                            .fill(if is_qsl_or_img {
+                                                                Color32::from_rgb(24, 102, 78)
+                                                            } else {
+                                                                Color32::from_rgb(42, 78, 118)
+                                                            });
+                                                            if ui
+                                                                .add(open_btn)
+                                                                .on_hover_cursor(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                )
+                                                                .clicked()
+                                                            {
                                                                 open_in_file_manager(p);
                                                             }
                                                         } else if !t.done {
@@ -2098,15 +2423,10 @@ impl OhfGuiApp {
                                 )
                                 .response;
                             if let Some(p) = open_path {
-                                if card_resp.double_clicked() {
-                                    open_in_file_manager(p);
-                                }
-                                card_resp
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text(format!(
-                                        "{}\n{ts_hover}\nDouble-click to open {p}",
-                                        t.name
-                                    ));
+                                card_resp.on_hover_text(format!(
+                                    "{}\n{ts_hover}\nClick Open to view {p}",
+                                    t.name
+                                ));
                             } else {
                                 card_resp.on_hover_text(format!("{}\n{ts_hover}", t.name));
                             }
@@ -4524,6 +4844,19 @@ impl OhfGuiApp {
             } else {
                 None
             };
+            let setup_acds_ctx = (
+                st.active_bandplan().profile.clone(),
+                st.link_status.as_ref().and_then(|ls| ls.dial_freq_hz),
+                st.link_status.as_ref().and_then(|ls| ls.cat_live) == Some(true),
+                st.link_status
+                    .as_ref()
+                    .map(|ls| ls.narrow_only)
+                    .unwrap_or(st.config.narrow_only),
+                st.link_status
+                    .as_ref()
+                    .map(|ls| ls.responder_enabled)
+                    .unwrap_or(false),
+            );
             let running_narrow_locked: bool = is_connected
                 && st
                     .link_status
@@ -5087,6 +5420,177 @@ impl OhfGuiApp {
                                         .color(Color32::from_rgb(245, 180, 100)),
                                 );
                             }
+                        }
+                    });
+                    ui.end_row();
+
+                    ui.label("Unattended / ACDS Responder:");
+                    ui.vertical(|ui| {
+                        let (ref bp_prof, dial_opt, cat_ok, narrow_now, live_resp) = setup_acds_ctx;
+                        let comp = ohf_app::evaluate_acds_compliance(
+                            bp_prof,
+                            dial_opt,
+                            cat_ok,
+                            narrow_now,
+                            None,
+                        );
+                        let (bg, fg) = match comp.level {
+                            ohf_app::AcdsComplianceLevel::OkWide => (
+                                Color32::from_rgb(20, 96, 72),
+                                Color32::from_rgb(185, 255, 225),
+                            ),
+                            ohf_app::AcdsComplianceLevel::OkNarrow => (
+                                Color32::from_rgb(28, 76, 112),
+                                Color32::from_rgb(185, 228, 255),
+                            ),
+                            ohf_app::AcdsComplianceLevel::WarnNarrowRequired => (
+                                Color32::from_rgb(122, 80, 18),
+                                Color32::from_rgb(255, 232, 165),
+                            ),
+                            ohf_app::AcdsComplianceLevel::Blocked => (
+                                Color32::from_rgb(120, 32, 36),
+                                Color32::from_rgb(255, 200, 200),
+                            ),
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut cfg.unattended, "Unattended automatic control (--unattended)")
+                                .on_hover_text(
+                                    "Enables regulatory automatic-control enforcement (requires live CAT in US/regional profiles; Save & Restart to apply).",
+                                );
+                            ui.checkbox(&mut cfg.responder_enabled, "Enable ACDS Responder (--responder)")
+                                .on_hover_text(
+                                    "Interactive session host: auto-greets inbound CONNECT peers and serves HELP, WX, QSL, TEST, BOARD, POST, LIST, GET, BYE plus external plugins in <data_dir>/responder_plugins.toml (Save & Restart to apply).",
+                                );
+                            if live_resp {
+                                pill(
+                                    ui,
+                                    "ACTIVE",
+                                    Color32::from_rgb(22, 92, 74),
+                                    Color32::from_rgb(180, 255, 225),
+                                );
+                            }
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            pill(ui, &comp.badge, bg, fg);
+                            ui.label(
+                                RichText::new(&comp.detail)
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(175, 195, 215)),
+                            );
+                        });
+                        if cfg.responder_enabled {
+                            ui.horizontal(|ui| {
+                                ui.label("Station note:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.responder_note)
+                                        .desired_width(240.0)
+                                        .hint_text("e.g. IC-7300 20W EFHW Oregon"),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                let mut wide_min = ((cfg.responder_max_wide_sec + 30) / 60).clamp(1, 120) as u32;
+                                ui.label("Max QSO Wide:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut wide_min)
+                                            .range(1..=120)
+                                            .suffix(" min")
+                                            .update_while_editing(false),
+                                    )
+                                    .changed()
+                                {
+                                    cfg.responder_max_wide_sec = u64::from(wide_min) * 60;
+                                }
+                                let mut narrow_min = ((cfg.responder_max_narrow_sec + 30) / 60).clamp(1, 120) as u32;
+                                ui.label("Narrow:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut narrow_min)
+                                            .range(1..=120)
+                                            .suffix(" min")
+                                            .update_while_editing(false),
+                                    )
+                                    .changed()
+                                {
+                                    cfg.responder_max_narrow_sec = u64::from(narrow_min) * 60;
+                                }
+                                let mut idle_s = cfg.responder_idle_sec.clamp(15, 600) as u32;
+                                ui.label("Idle:");
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut idle_s)
+                                            .range(15..=600)
+                                            .suffix(" s")
+                                            .update_while_editing(false),
+                                    )
+                                    .changed()
+                                {
+                                    cfg.responder_idle_sec = u64::from(idle_s);
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("UTC schedule:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.responder_schedule)
+                                        .desired_width(240.0)
+                                        .hint_text("03:00=80m ACDS,14:00=20m ACDS"),
+                                );
+                            });
+                            if let Err(sched_err) = ohf_app::validate_responder_schedule(
+                                &cfg.responder_schedule,
+                                bp_prof,
+                                cfg.narrow_only,
+                            ) {
+                                ui.label(
+                                    RichText::new(sched_err)
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(245, 165, 95)),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Nodes directory:");
+                                let nurl_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.responder_nodes_url)
+                                        .desired_width(210.0)
+                                        .hint_text("https://ohf2800.org (blank = off)"),
+                                );
+                                if nurl_resp.changed() {
+                                    cfg.responder_nodes_url
+                                        .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                                }
+                                if ui.small_button("Use ohf2800.org").clicked() {
+                                    cfg.responder_nodes_url =
+                                        ohf_app::DEFAULT_LIVE_NODES_URL.to_owned();
+                                }
+                            });
+                            if !cfg.responder_nodes_url.trim().is_empty()
+                                && !ohf_app::config::is_valid_ml_telemetry_url(
+                                    &cfg.responder_nodes_url,
+                                )
+                            {
+                                ui.label(
+                                    RichText::new(
+                                        "Nodes directory URL must be https://... with no userinfo (or http://localhost / http://127.0.0.1 for local testing).",
+                                    )
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(245, 165, 95)),
+                                );
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("Local WX file:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut cfg.responder_wx_file)
+                                        .desired_width(240.0)
+                                        .hint_text("Optional text file read by WX cmd"),
+                                );
+                            });
+                            ui.label(
+                                RichText::new(
+                                    "Regulatory note: verify unattended/ACDS rules for your national licence (e.g. US § 97.221(b), Canada ISED RBR-4, UK/EU club/NoV). Optional OHF_NODES_TOKEN env var claims your callsign on ohf2800.org/nodes.",
+                                )
+                                .size(10.0)
+                                .color(Color32::from_rgb(145, 165, 185)),
+                            );
                         }
                     });
                     ui.end_row();
@@ -7579,6 +8083,7 @@ impl OhfGuiApp {
                                                 CallingMode::Wide
                                             },
                                             carrier_hz: None,
+                                            acds: false,
                                             note: self.profile_edit_new_note.trim().to_owned(),
                                         });
                                         self.profile_edit_new_label.clear();

@@ -856,6 +856,43 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
         args.push(format!("--busy-ml-mode={busy_ml_mode}"));
     }
 
+    if cfg.unattended {
+        args.push("--unattended".into());
+    }
+    if cfg.responder_enabled {
+        args.push("--responder".into());
+        let note = cfg.responder_note.trim();
+        if !note.is_empty() {
+            args.push(format!("--responder-note={note}"));
+        }
+        args.push(format!(
+            "--responder-max-wide-sec={}",
+            cfg.responder_max_wide_sec.clamp(60, 7200)
+        ));
+        args.push(format!(
+            "--responder-max-narrow-sec={}",
+            cfg.responder_max_narrow_sec.clamp(60, 7200)
+        ));
+        args.push(format!(
+            "--responder-idle-sec={}",
+            cfg.responder_idle_sec.clamp(15, 600)
+        ));
+        let sched = cfg.responder_schedule.trim();
+        if !sched.is_empty() {
+            args.push(format!("--responder-schedule={sched}"));
+        }
+        let nurl = cfg.responder_nodes_url.trim();
+        if !nurl.is_empty() && crate::config::is_valid_ml_telemetry_url(nurl) {
+            args.push(format!("--responder-nodes-url={nurl}"));
+        }
+        let wx = cfg.responder_wx_file.trim();
+        if !wx.is_empty() {
+            args.push(format!("--responder-wx-file={wx}"));
+        }
+    } else {
+        args.push("--no-responder".into());
+    }
+
     match cfg.ptt_kind {
         PttKind::Flrig => {
             args.push("--flrig-host".into());

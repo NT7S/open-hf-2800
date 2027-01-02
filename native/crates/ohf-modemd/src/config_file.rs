@@ -117,6 +117,17 @@ pub(crate) struct DaemonFileConfig {
     pub ml_telemetry_url: Option<String>,
     pub acm_mode: Option<String>,
     pub busy_ml_mode: Option<String>,
+
+    // Unattended ACDS Responder / BBS host
+    pub unattended: Option<bool>,
+    pub responder_enabled: Option<bool>,
+    pub responder_note: Option<String>,
+    pub responder_max_wide_sec: Option<u64>,
+    pub responder_max_narrow_sec: Option<u64>,
+    pub responder_idle_sec: Option<u64>,
+    pub responder_schedule: Option<String>,
+    pub responder_nodes_url: Option<String>,
+    pub responder_wx_file: Option<String>,
 }
 
 #[inline]
@@ -807,6 +818,55 @@ fn apply_file_config(
             if !v.trim().is_empty() {
                 cli.busy_ml_mode = v.trim().to_ascii_lowercase();
             }
+        }
+    }
+
+    // Unattended ACDS Responder
+    if !is_cli_pair_set(matches, "unattended", "no_unattended") {
+        if let Some(v) = cfg.unattended {
+            cli.unattended = v;
+            cli.no_unattended = !v;
+        }
+    }
+    if !is_cli_pair_set(matches, "responder", "no_responder") {
+        if let Some(v) = cfg.responder_enabled {
+            cli.responder = v;
+            cli.no_responder = !v;
+        }
+    }
+    if !is_cli_set(matches, "responder_note") {
+        if let Some(ref v) = cfg.responder_note {
+            cli.responder_note = v.trim().to_owned();
+        }
+    }
+    if !is_cli_set(matches, "responder_max_wide_sec") {
+        if let Some(v) = cfg.responder_max_wide_sec {
+            cli.responder_max_wide_sec = v;
+        }
+    }
+    if !is_cli_set(matches, "responder_max_narrow_sec") {
+        if let Some(v) = cfg.responder_max_narrow_sec {
+            cli.responder_max_narrow_sec = v;
+        }
+    }
+    if !is_cli_set(matches, "responder_idle_sec") {
+        if let Some(v) = cfg.responder_idle_sec {
+            cli.responder_idle_sec = v;
+        }
+    }
+    if !is_cli_set(matches, "responder_schedule") {
+        if let Some(ref v) = cfg.responder_schedule {
+            cli.responder_schedule = v.trim().to_owned();
+        }
+    }
+    if !is_cli_set(matches, "responder_nodes_url") {
+        if let Some(ref v) = cfg.responder_nodes_url {
+            cli.responder_nodes_url = v.trim().to_owned();
+        }
+    }
+    if !is_cli_set(matches, "responder_wx_file") {
+        if let Some(ref v) = cfg.responder_wx_file {
+            cli.responder_wx_file = resolve_config_dir_path(v, cfg_dir);
         }
     }
     Ok(())
