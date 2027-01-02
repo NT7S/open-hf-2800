@@ -2146,6 +2146,20 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            for slot in &schedule {
+                if let Err(e) = responder::resolve_and_check_schedule_target(
+                    &slot.target,
+                    &startup_bandplan,
+                    cli.enforce_bandplan,
+                    cli.narrow_only,
+                ) {
+                    eprintln!("[ohf-modemd] Invalid --responder-schedule: {e}");
+                    if let Some(m) = managed_rigctld {
+                        m.stop();
+                    }
+                    return ExitCode::from(2);
+                }
+            }
             let nodes_url = cli.responder_nodes_url.trim().to_owned();
             if !nodes_url.is_empty() && !responder::is_valid_https_or_loopback_url(&nodes_url) {
                 eprintln!(
@@ -2172,7 +2186,6 @@ fn main() -> ExitCode {
                     .map(|d| d.data_local_dir().to_path_buf())
                     .unwrap_or_else(|| PathBuf::from("./ohf_data"))
             };
-            let profiles_root = data_dir.join("profiles");
             let nodes_token = std::env::var("OHF_NODES_TOKEN")
                 .or_else(|_| std::env::var("OHF_DIRECTORY_TOKEN"))
                 .unwrap_or_default();
@@ -2195,65 +2208,8 @@ fn main() -> ExitCode {
                 ..responder::ResponderConfig::default()
             };
             let eng_qsy = Arc::clone(&engine);
-            let prof_fallback = startup_bandplan.clone();
-            let schedule_qsy_fn: responder::ScheduleQsyFn = Arc::new(move |target: &str| {
-                let st = eng_qsy.get_status();
-                let prof = resolve_profile_arg(&st.profile_id, Some(&profiles_root))
-                    .unwrap_or_else(|_| prof_fallback.clone());
-                if let Some((dial_hz, mode)) = prof.resolve_calling_preset(target) {
-                    let narrow = mode == ohf_proto::CallingMode::Narrow;
-                    if narrow {
-                        // PR #97 safety ordering: tighten to narrow BEFORE QSY, revert if CAT fails.
-                        let prev_narrow = st.narrow_only;
-                        eng_qsy.set_narrow_only(true);
-                        let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
-                        if !ok || detail != "cat" {
-                            eng_qsy.set_narrow_only(prev_narrow);
-                            return Err(if !ok {
-                                detail
-                            } else {
-                                "automated schedule QSY requires live CAT control".into()
-                            });
-                        }
-                        Ok(format!(
-                            "{target} ({:.4} MHz, {})",
-                            actual_hz.unwrap_or(dial_hz) / 1e6,
-                            responder::calling_mode_label(mode)
-                        ))
-                    } else {
-                        // PR #97 safety ordering: QSY via live CAT FIRST, widen ONLY after QSY lands.
-                        let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
-                        if !ok || detail != "cat" {
-                            return Err(if !ok {
-                                detail
-                            } else {
-                                "automated schedule QSY requires live CAT control".into()
-                            });
-                        }
-                        if !eng_qsy.set_narrow_only(false) {
-                            return Err(format!(
-                                "tuned {:.4} MHz but engine refused to unlock wide mode (check profile/narrow lock)",
-                                actual_hz.unwrap_or(dial_hz) / 1e6
-                            ));
-                        }
-                        Ok(format!(
-                            "{target} ({:.4} MHz, {})",
-                            actual_hz.unwrap_or(dial_hz) / 1e6,
-                            responder::calling_mode_label(mode)
-                        ))
-                    }
-                } else {
-                    let hz = ohf_rig::parse_freq_input_hz(target)?;
-                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(hz);
-                    if ok && detail == "cat" {
-                        Ok(format!("{:.4} MHz", actual_hz.unwrap_or(hz) / 1e6))
-                    } else if !ok {
-                        Err(detail)
-                    } else {
-                        Err("automated schedule QSY requires live CAT control".into())
-                    }
-                }
-            });
+            let schedule_qsy_fn: responder::ScheduleQsyFn =
+                Arc::new(move |target: &str| responder::execute_schedule_qsy(&eng_qsy, target));
             let svc = responder::ResponderService::start(
                 Arc::clone(&engine),
                 resp_cfg,

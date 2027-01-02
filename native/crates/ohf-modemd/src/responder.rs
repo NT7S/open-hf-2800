@@ -23,8 +23,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use chrono::{Timelike, Utc};
-use ohf_l2::{pack_file_bytes_payload, OpenHFLinkEngine, FILE_STREAM_ID};
-use ohf_proto::{CallingMode, StreamId};
+use ohf_l2::{
+    evaluate_tx_policy_with_profile, pack_file_bytes_payload, OpenHFLinkEngine, TxPolicyInput,
+    FILE_STREAM_ID,
+};
+use ohf_proto::{AdvisoryKind, BandplanProfile, CallingMode, GearId, StreamId, USB_CARRIER_HZ};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
@@ -247,6 +250,239 @@ pub fn active_schedule_slot(slots: &[ScheduleSlot], minute_utc: u16) -> Option<&
         .rev()
         .find(|s| s.start_minute_utc <= minute_utc)
         .or_else(|| slots.last())
+}
+
+/// Normalize a callsign to its base callsign by stripping a trailing numeric `-SSID` (e.g.
+/// `K7TEST-1` -> `K7TEST`, `VE7/K7TEST-15` -> `VE7/K7TEST`) so stations cannot bypass per-call
+/// session cooldowns or guestbook rate limits by rotating SSIDs.
+pub fn base_callsign_key(call: &str) -> String {
+    let up = call.trim().to_ascii_uppercase();
+    if let Some((base, suffix)) = up.rsplit_once('-') {
+        if !base.is_empty() && !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+            return base.to_owned();
+        }
+    }
+    up
+}
+
+/// Resolve a responder schedule target (bandplan preset or raw frequency) and verify it is
+/// legally permitted for unattended ACDS operation under `profile` BEFORE any CAT QSY occurs.
+///
+/// Returns `(dial_hz, target_narrow_only, human_label)` on success.
+pub fn resolve_and_check_schedule_target(
+    target: &str,
+    profile: &BandplanProfile,
+    enforce_bandplan: bool,
+    narrow_locked: bool,
+) -> Result<(f64, bool, String), String> {
+    let carrier_hz = f64::from(USB_CARRIER_HZ);
+    if let Some((dial_hz, mode)) = profile.resolve_calling_preset(target) {
+        let narrow = mode == CallingMode::Narrow;
+        let probe_gear = if narrow { GearId::N1 } else { GearId::G2 };
+        let dec = evaluate_tx_policy_with_profile(
+            profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: true,
+                narrow_locked,
+                dial_hz: Some(dial_hz),
+                has_live_cat: true,
+                gear: probe_gear,
+                carrier_hz,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: true,
+            },
+        );
+        if !dec.allowed {
+            return Err(format!(
+                "schedule target '{target}' ({:.4} MHz, {}) blocked by unattended policy: {}",
+                dial_hz / 1e6,
+                calling_mode_label(mode),
+                dec.reason
+            ));
+        }
+        if let Some(ref adv) = dec.advisory {
+            if adv.kind == AdvisoryKind::Keepout
+                || (!narrow && adv.kind == AdvisoryKind::SuggestNarrow)
+            {
+                return Err(format!(
+                    "schedule target '{target}' ({:.4} MHz, {}) blocked by bandplan: {}",
+                    dial_hz / 1e6,
+                    calling_mode_label(mode),
+                    adv.message
+                ));
+            }
+        }
+        return Ok((
+            dial_hz,
+            narrow,
+            format!(
+                "{target} ({:.4} MHz, {})",
+                dial_hz / 1e6,
+                calling_mode_label(mode)
+            ),
+        ));
+    }
+
+    let hz = ohf_rig::parse_freq_input_hz(target)?;
+    if !narrow_locked {
+        let dec_wide = evaluate_tx_policy_with_profile(
+            profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: true,
+                narrow_locked: false,
+                dial_hz: Some(hz),
+                has_live_cat: true,
+                gear: GearId::G2,
+                carrier_hz,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: true,
+            },
+        );
+        let wide_advisory_blocks = dec_wide.advisory.as_ref().is_some_and(|a| {
+            matches!(a.kind, AdvisoryKind::Keepout | AdvisoryKind::SuggestNarrow)
+        });
+        if dec_wide.allowed && !wide_advisory_blocks {
+            return Ok((hz, false, format!("{:.4} MHz (wide)", hz / 1e6)));
+        }
+        let dec_narrow = evaluate_tx_policy_with_profile(
+            profile,
+            enforce_bandplan,
+            TxPolicyInput {
+                unattended: true,
+                narrow_locked: false,
+                dial_hz: Some(hz),
+                has_live_cat: true,
+                gear: GearId::N1,
+                carrier_hz,
+                tx_kind: "data",
+                stream_id: Some(StreamId::Chat as u8),
+                is_interrogation_reply: true,
+            },
+        );
+        let narrow_keepout = dec_narrow
+            .advisory
+            .as_ref()
+            .is_some_and(|a| a.kind == AdvisoryKind::Keepout);
+        if dec_narrow.allowed && !narrow_keepout {
+            return Ok((hz, true, format!("{:.4} MHz (narrow)", hz / 1e6)));
+        }
+        let reason = if !dec_wide.allowed {
+            dec_wide.reason
+        } else if let Some(adv) = dec_narrow.advisory.or(dec_wide.advisory) {
+            adv.message
+        } else {
+            dec_narrow.reason
+        };
+        return Err(format!(
+            "schedule target '{target}' ({:.4} MHz) blocked by unattended policy: {reason}",
+            hz / 1e6
+        ));
+    }
+
+    let dec_narrow = evaluate_tx_policy_with_profile(
+        profile,
+        enforce_bandplan,
+        TxPolicyInput {
+            unattended: true,
+            narrow_locked: true,
+            dial_hz: Some(hz),
+            has_live_cat: true,
+            gear: GearId::N1,
+            carrier_hz,
+            tx_kind: "data",
+            stream_id: Some(StreamId::Chat as u8),
+            is_interrogation_reply: true,
+        },
+    );
+    let narrow_keepout = dec_narrow
+        .advisory
+        .as_ref()
+        .is_some_and(|a| a.kind == AdvisoryKind::Keepout);
+    if dec_narrow.allowed && !narrow_keepout {
+        Ok((hz, true, format!("{:.4} MHz (narrow)", hz / 1e6)))
+    } else {
+        let reason = if !dec_narrow.allowed {
+            dec_narrow.reason
+        } else {
+            dec_narrow
+                .advisory
+                .map(|a| a.message)
+                .unwrap_or_else(|| "keep-out segment".into())
+        };
+        Err(format!(
+            "schedule target '{target}' ({:.4} MHz) blocked by unattended policy: {reason}",
+            hz / 1e6
+        ))
+    }
+}
+
+/// Validate `target` against the engine's live unattended regulatory policy, then execute a
+/// PR #97 safe-ordered CAT QSY and verify the transceiver moved within 100 Hz.
+pub fn execute_schedule_qsy(engine: &OpenHFLinkEngine, target: &str) -> Result<String, String> {
+    let st = engine.get_status();
+    let prof = engine.active_profile();
+    let enforce_bp = engine.is_enforce_bandplan();
+    let (dial_hz, narrow, label) =
+        resolve_and_check_schedule_target(target, &prof, enforce_bp, st.narrow_locked)?;
+
+    if narrow {
+        // PR #97 safety ordering: tighten to narrow BEFORE QSY, revert if CAT fails or mismatches.
+        let prev_narrow = st.narrow_only;
+        engine.set_narrow_only(true);
+        let (ok, detail, actual_hz) = engine.set_dial_freq_hz(dial_hz);
+        let confirmed = ok
+            && detail == "cat"
+            && actual_hz.is_some_and(|a| (a - dial_hz).abs() <= 100.0);
+        if !confirmed {
+            engine.set_narrow_only(prev_narrow);
+            return Err(if !ok {
+                detail
+            } else if detail != "cat" {
+                "automated schedule QSY requires live CAT control".into()
+            } else {
+                format!(
+                    "CAT readback mismatch: requested {:.4} MHz, radio reported {}",
+                    dial_hz / 1e6,
+                    actual_hz
+                        .map(|a| format!("{:.4} MHz", a / 1e6))
+                        .unwrap_or_else(|| "unknown".into())
+                )
+            });
+        }
+        Ok(label)
+    } else {
+        // PR #97 safety ordering: QSY via live CAT FIRST, widen ONLY after QSY lands & verifies.
+        let (ok, detail, actual_hz) = engine.set_dial_freq_hz(dial_hz);
+        let confirmed = ok
+            && detail == "cat"
+            && actual_hz.is_some_and(|a| (a - dial_hz).abs() <= 100.0);
+        if !confirmed {
+            return Err(if !ok {
+                detail
+            } else if detail != "cat" {
+                "automated schedule QSY requires live CAT control".into()
+            } else {
+                format!(
+                    "CAT readback mismatch: requested {:.4} MHz, radio reported {}",
+                    dial_hz / 1e6,
+                    actual_hz
+                        .map(|a| format!("{:.4} MHz", a / 1e6))
+                        .unwrap_or_else(|| "unknown".into())
+                )
+            });
+        }
+        if !engine.set_narrow_only(false) {
+            return Err(format!(
+                "tuned {:.4} MHz but engine refused to unlock wide mode (check profile/narrow lock)",
+                actual_hz.unwrap_or(dial_hz) / 1e6
+            ));
+        }
+        Ok(label)
+    }
 }
 
 /// Gear-based speedtest payload ceiling targeting ~60–90 s airtime per gear so slow or
@@ -604,7 +840,7 @@ impl BoardStore {
         if clean.is_empty() {
             return Err("Usage: POST <message>".into());
         }
-        let key = call.trim().to_ascii_uppercase();
+        let key = base_callsign_key(call);
         {
             let mut map = self.last_post_by_call.lock().unwrap();
             map.retain(|_, ts| ts.elapsed().as_secs() < BOARD_POST_COOLDOWN_SEC);
@@ -1690,9 +1926,10 @@ impl ResponderService {
                 let mut g = self.inner.lock().unwrap();
                 g.pending_cmds.clear();
                 let cd_sec = g.cfg.per_call_cooldown_sec;
+                let cd_key = base_callsign_key(&peer_call);
                 g.last_disconnect_by_call
                     .retain(|_, ts| ts.elapsed().as_secs() < cd_sec);
-                if let Some(prev_end) = g.last_disconnect_by_call.get(&peer_call) {
+                if let Some(prev_end) = g.last_disconnect_by_call.get(&cd_key) {
                     let elapsed = prev_end.elapsed().as_secs();
                     if elapsed < cd_sec {
                         let rem = cd_sec.saturating_sub(elapsed).max(1);
@@ -1797,7 +2034,8 @@ impl ResponderService {
             if let Some(sess) = g.session.take() {
                 // Do not reset cooldown timer if this session was itself a cooldown rejection.
                 if !sess.cooldown_reject {
-                    g.last_disconnect_by_call.insert(sess.peer, Instant::now());
+                    g.last_disconnect_by_call
+                        .insert(base_callsign_key(&sess.peer), Instant::now());
                 }
             }
             drop(g);
@@ -1815,12 +2053,13 @@ impl ResponderService {
             let Some(sess) = g.session.as_mut() else {
                 return;
             };
-            // Any inbound stream activity (including File uploads) keeps the session active.
-            sess.last_activity = Instant::now();
-            // Reject/ignore commands once disconnect is pending (cooldown, BYE, idle, time-cap).
+            // Only valid Chat stream traffic refreshes the idle timer; the responder does not
+            // accept inbound file uploads, so trickle bytes on non-chat streams cannot keep a
+            // session alive past `idle_disconnect_sec`.
             if stream_id != CHAT_STREAM_ID || sess.pending_disconnect || sess.cooldown_reject {
                 return;
             }
+            sess.last_activity = Instant::now();
             let gen_id = sess.gen_id;
             let text = String::from_utf8_lossy(data);
             if sess.chat_rx_buf.len() + text.len() <= 4096 {
@@ -2727,6 +2966,206 @@ mod tests {
 
         svc.stop();
         eng_peer.stop();
+        eng_node.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn unattended_schedule_refuses_disallowed_presets_and_raw_freqs_without_qsy() {
+        use ohf_l2::{EngineConfig, SimChannelHub};
+
+        let hub = SimChannelHub::new();
+        let rig = hub.attach("NT7S-10");
+        rig.set_cat_freq(Some(14_107_000.0), true);
+
+        let mut cfg = EngineConfig::new("NT7S-10");
+        cfg.cw_id_enabled = false;
+        cfg.unattended = true;
+        let eng = Arc::new(OpenHFLinkEngine::new(cfg, rig, None, None).unwrap());
+
+        // Attended-only 20m Wide preset (14.1450 MHz) MUST be refused without moving the dial.
+        let err_20m = execute_schedule_qsy(&eng, "20m").unwrap_err();
+        assert!(
+            err_20m.contains("blocked by unattended policy"),
+            "unexpected err: {err_20m}"
+        );
+        assert_eq!(eng.get_status().dial_freq_hz, Some(14_107_000.0));
+        assert!(!eng.get_status().narrow_only);
+
+        // Phone-segment raw frequency (14.250 MHz) MUST be refused without moving the dial.
+        assert!(execute_schedule_qsy(&eng, "14.250").is_err());
+        assert_eq!(eng.get_status().dial_freq_hz, Some(14_107_000.0));
+
+        // Out-of-band raw frequency (11.000 MHz) MUST be refused without moving the dial.
+        assert!(execute_schedule_qsy(&eng, "11.000").is_err());
+        assert_eq!(eng.get_status().dial_freq_hz, Some(14_107_000.0));
+
+        // Authorized Narrow ACDS preset tightens to narrow BEFORE QSY and lands on 10.142 MHz.
+        execute_schedule_qsy(&eng, "30m N-ACDS").expect("30m N-ACDS should succeed");
+        assert_eq!(eng.get_status().dial_freq_hz, Some(10_142_000.0));
+        assert!(eng.get_status().narrow_only);
+
+        // Authorized Wide ACDS preset moves back to 14.107 MHz and unlocks wide mode.
+        execute_schedule_qsy(&eng, "20m ACDS").expect("20m ACDS should succeed");
+        assert_eq!(eng.get_status().dial_freq_hz, Some(14_107_000.0));
+        assert!(!eng.get_status().narrow_only);
+
+        // Raw 10.142 MHz (valid narrow interrogation ACDS) auto-tightens to narrow BEFORE QSY.
+        execute_schedule_qsy(&eng, "10.142").expect("raw 10.142 MHz narrow ACDS should succeed");
+        assert_eq!(eng.get_status().dial_freq_hz, Some(10_142_000.0));
+        assert!(eng.get_status().narrow_only);
+    }
+
+    #[test]
+    fn cooldown_keys_base_callsign_across_ssids_and_non_chat_stream_does_not_reset_idle() {
+        use ohf_l2::{EngineConfig, SimChannelHub};
+
+        assert_eq!(base_callsign_key("K7TEST"), "K7TEST");
+        assert_eq!(base_callsign_key("k7test-1"), "K7TEST");
+        assert_eq!(base_callsign_key("VE7/K7TEST-15"), "VE7/K7TEST");
+        assert_eq!(base_callsign_key("NT7S-10"), "NT7S");
+
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_cd_idle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let hub = SimChannelHub::new();
+        let rig_node = hub.attach("NT7S-10");
+        let rig_peer1 = hub.attach("K7TEST");
+        let rig_peer2 = hub.attach("K7TEST-1");
+        rig_node.set_cat_freq(Some(14_107_000.0), true);
+        rig_peer1.set_cat_freq(Some(14_107_000.0), true);
+        rig_peer2.set_cat_freq(Some(14_107_000.0), true);
+
+        let mut cfg_node = EngineConfig::new("NT7S-10");
+        cfg_node.cw_id_enabled = false;
+        cfg_node.unattended = true;
+        let mut cfg_p1 = EngineConfig::new("K7TEST");
+        cfg_p1.cw_id_enabled = false;
+        let mut cfg_p2 = EngineConfig::new("K7TEST-1");
+        cfg_p2.cw_id_enabled = false;
+
+        let eng_node = Arc::new(OpenHFLinkEngine::new(cfg_node, rig_node, None, None).unwrap());
+        let eng_p1 = Arc::new(OpenHFLinkEngine::new(cfg_p1, rig_peer1, None, None).unwrap());
+        let eng_p2 = Arc::new(OpenHFLinkEngine::new(cfg_p2, rig_peer2, None, None).unwrap());
+
+        let p1_chat = Arc::new(Mutex::new(Vec::<String>::new()));
+        let p2_chat = Arc::new(Mutex::new(Vec::<String>::new()));
+        {
+            let c1 = Arc::clone(&p1_chat);
+            eng_p1.update_callbacks(|cbs| {
+                cbs.on_stream_data = Some(Arc::new(move |sid, _off, data, _fin| {
+                    if sid == CHAT_STREAM_ID {
+                        c1.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&data).into_owned());
+                    }
+                }));
+            });
+            let c2 = Arc::clone(&p2_chat);
+            eng_p2.update_callbacks(|cbs| {
+                cbs.on_stream_data = Some(Arc::new(move |sid, _off, data, _fin| {
+                    if sid == CHAT_STREAM_ID {
+                        c2.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&data).into_owned());
+                    }
+                }));
+            });
+        }
+
+        let resp_cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            grid: "CN85kb".into(),
+            data_dir: tmp.clone(),
+            max_session_sec_wide: 30,
+            idle_disconnect_sec: 2,
+            per_call_cooldown_sec: 30,
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let svc = ResponderService::start(Arc::clone(&eng_node), resp_cfg, None);
+        eng_node.start();
+        eng_p1.start();
+
+        // 1. Connect as K7TEST and wait for greeting.
+        eng_p1.connect("NT7S-10", None, None).unwrap();
+        let dl = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < dl {
+            if p1_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("DE NT7S-10") && m.contains("Cmds:"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(p1_chat
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.contains("Cmds:")));
+
+        // 2. Trickle non-chat FILE_STREAM_ID bytes every 500 ms; idle_disconnect_sec (2s) must
+        // still fire well before max_session_sec_wide (30s).
+        let idle_start = Instant::now();
+        let mut last_trickle = Instant::now();
+        while idle_start.elapsed() < Duration::from_secs(14) {
+            if eng_node.get_status().state == "IDLE" {
+                break;
+            }
+            if last_trickle.elapsed() >= Duration::from_millis(500) {
+                let _ = eng_p1.send_stream_data(FILE_STREAM_ID, b"x", false, Some(false), Some(false));
+                last_trickle = Instant::now();
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(
+            eng_node.get_status().state,
+            "IDLE",
+            "non-chat stream trickle must not defeat idle timeout"
+        );
+        assert!(
+            p1_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("Idle timeout")),
+            "expected idle timeout notice, got {:?}",
+            p1_chat.lock().unwrap()
+        );
+        eng_p1.stop();
+
+        // 3. Reconnect immediately as K7TEST-1 (different SSID, same base callsign): must hit cooldown!
+        eng_p2.start();
+        eng_p2.connect("NT7S-10", None, None).unwrap();
+        let dl2 = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < dl2 {
+            if p2_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("Cooldown active"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let p2_msgs = p2_chat.lock().unwrap().clone();
+        assert!(
+            p2_msgs.iter().any(|m| m.contains("Cooldown active")),
+            "K7TEST-1 must share cooldown with K7TEST, got {p2_msgs:?}"
+        );
+        assert!(
+            !p2_msgs.iter().any(|m| m.contains("Cmds:")),
+            "K7TEST-1 must not receive normal greeting during cooldown"
+        );
+
+        svc.stop();
+        eng_p2.stop();
         eng_node.stop();
         let _ = fs::remove_dir_all(&tmp);
     }

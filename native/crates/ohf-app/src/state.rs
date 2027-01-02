@@ -640,27 +640,31 @@ fn defer_auto_cq_locked(st: &mut AppState, settle: Duration) {
     crate::ohfd_seq::defer_ohfd_repeat_for_qsy(&mut st.ohfd_repeat, settle);
 }
 
-/// Send `SET_FREQ` and apply the daemon's reply (dial, manual fallback, notice). Returns whether
-/// the QSY succeeded. Shared by `set_freq_hz` and `select_calling_preset`.
-fn send_set_freq_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, freq_hz: f64) -> bool {
+/// Send `SET_FREQ`, apply the daemon's reply (dial, manual fallback, notice), and return
+/// `Some((reported_freq_hz, source))` when `ok` is true. Notice `reported_freq_hz` preserves
+/// `None` if the daemon omitted `freq_hz`, so callers verifying CAT QSY can detect missing or
+/// mismatched readbacks instead of assuming the requested frequency landed.
+fn send_set_freq_and_apply_detail(
+    c: &OhfConnection,
+    st_c: &Mutex<AppState>,
+    freq_hz: f64,
+) -> Option<(Option<f64>, String)> {
     let reply = c.send_cmd(&ControlCmd::SetFreq {
         freq_hz: Some(freq_hz),
     });
     let Ok(mut s) = st_c.lock() else {
-        return false;
+        return None;
     };
     match reply {
         Ok(resp) if resp.ok => {
-            let actual = resp
-                .extra
-                .get("freq_hz")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(freq_hz);
+            let reported = resp.extra.get("freq_hz").and_then(|v| v.as_f64());
+            let actual = reported.unwrap_or(freq_hz);
             let source = resp
                 .extra
                 .get("source")
                 .and_then(|v| v.as_str())
-                .unwrap_or("manual");
+                .unwrap_or("manual")
+                .to_owned();
             if source != "cat" {
                 s.config.manual_freq_hz = actual;
             }
@@ -672,20 +676,26 @@ fn send_set_freq_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, freq_hz: f
             } else {
                 format!("Dial frequency set to {:.4} MHz (manual)", actual / 1e6)
             });
-            true
+            Some((reported, source))
         }
         Ok(resp) => {
             s.set_last_notice(
                 resp.error
                     .unwrap_or_else(|| "Daemon refused QSY request".into()),
             );
-            false
+            None
         }
         Err(e) => {
             s.set_last_notice(format!("QSY failed: {e}"));
-            false
+            None
         }
     }
+}
+
+/// Send `SET_FREQ` and apply the daemon's reply (dial, manual fallback, notice). Returns whether
+/// the QSY succeeded. Shared by `set_freq_hz` and `select_calling_preset`.
+fn send_set_freq_and_apply(c: &OhfConnection, st_c: &Mutex<AppState>, freq_hz: f64) -> bool {
+    send_set_freq_and_apply_detail(c, st_c, freq_hz).is_some()
 }
 
 /// Send `SET_NARROW_ONLY` and apply the daemon's reply to `link_status`. Returns whether the
@@ -10109,6 +10119,19 @@ impl AppController {
                     return;
                 }
             }
+            let active_prof = st.active_bandplan().profile.clone();
+            let enforce_bp = st
+                .link_status
+                .as_ref()
+                .map(|ls| ls.enforce_bandplan)
+                .unwrap_or(st.config.enforce_bandplan);
+            if let Err(policy_err) =
+                crate::nodes::validate_live_node_dial(&active_prof, enforce_bp, dial_hz, narrow)
+            {
+                st.set_last_notice(format!("Refused QSY & Connect to {peer}: {policy_err}"));
+                (self.wake_ui)();
+                return;
+            }
         }
 
         let target_hz = dial_hz as f64;
@@ -10122,6 +10145,12 @@ impl AppController {
         thread::spawn(move || {
             let _qsy_guard = qsy_mu.lock().unwrap_or_else(|e| e.into_inner());
             if qsy_gen.load(Ordering::SeqCst) != my_gen {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice(format!(
+                        "QSY & Connect to {peer} cancelled: superseded by another QSY."
+                    ));
+                }
+                wake();
                 return;
             }
             let Some(c) = conn else {
@@ -10155,9 +10184,28 @@ impl AppController {
                 wake();
                 return;
             }
-            if !send_set_freq_and_apply(&c, &st_c, target_hz) {
+            let Some((reported_hz, source)) = send_set_freq_and_apply_detail(&c, &st_c, target_hz)
+            else {
                 if narrow && !cur_narrow {
                     let _ = send_narrow_only_and_apply(&c, &st_c, false);
+                }
+                wake();
+                return;
+            };
+            // Verify SET_FREQ actually reported a matching dial before widening or connecting.
+            let qsy_matched = reported_hz.is_some_and(|a| (a - target_hz).abs() <= 100.0);
+            if !qsy_matched {
+                if narrow && !cur_narrow {
+                    let _ = send_narrow_only_and_apply(&c, &st_c, false);
+                }
+                if let Ok(mut s) = st_c.lock() {
+                    let got_str = reported_hz
+                        .map(|a| format!("{:.4} MHz", a / 1e6))
+                        .unwrap_or_else(|| "unknown".into());
+                    s.set_last_notice(format!(
+                        "QSY to {:.4} MHz was not confirmed (daemon reported {got_str}) — Connect to {peer} aborted.",
+                        target_hz / 1e6
+                    ));
                 }
                 wake();
                 return;
@@ -10166,12 +10214,68 @@ impl AppController {
                 wake();
                 return;
             }
-            if cat_live {
+            let need_cat_verify = cat_live || source == "cat";
+            if need_cat_verify {
                 // Allow VFO/CAT relays and audio pipeline to settle before keying CONNECT.
                 thread::sleep(Duration::from_millis(300));
             }
             if qsy_gen.load(Ordering::SeqCst) != my_gen {
+                if let Ok(mut s) = st_c.lock() {
+                    s.set_last_notice(format!(
+                        "Connect to {peer} cancelled: superseded by another QSY during settle."
+                    ));
+                }
+                wake();
                 return;
+            }
+            if need_cat_verify {
+                // Re-query live daemon STATUS after settle so we never key CONNECT on the old dial.
+                match c.send_cmd(&ControlCmd::Status) {
+                    Ok(resp) if resp.ok => {
+                        let live_cat = resp
+                            .extra
+                            .get("cat_live")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let live_dial = resp.extra.get("dial_freq_hz").and_then(|v| v.as_f64());
+                        let live_narrow = resp.extra.get("narrow_only").and_then(|v| v.as_bool());
+                        let dial_ok = live_dial.is_some_and(|a| (a - target_hz).abs() <= 100.0);
+                        let mode_ok = live_narrow.is_none_or(|n| n == narrow);
+                        if !live_cat || !dial_ok || !mode_ok {
+                            if let Ok(mut s) = st_c.lock() {
+                                let got_str = live_dial
+                                    .map(|a| format!("{:.4} MHz", a / 1e6))
+                                    .unwrap_or_else(|| "unknown".into());
+                                s.set_last_notice(format!(
+                                    "CAT readback after QSY did not confirm {:.4} MHz ({}, cat_live={live_cat}, got {got_str}) — Connect to {peer} aborted.",
+                                    target_hz / 1e6,
+                                    if narrow { "OHF500" } else { "OHF2800" }
+                                ));
+                            }
+                            wake();
+                            return;
+                        }
+                    }
+                    Ok(resp) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.set_last_notice(format!(
+                                "Could not verify CAT dial before Connect to {peer}: {}",
+                                resp.error.as_deref().unwrap_or("STATUS refused")
+                            ));
+                        }
+                        wake();
+                        return;
+                    }
+                    Err(e) => {
+                        if let Ok(mut s) = st_c.lock() {
+                            s.set_last_notice(format!(
+                                "Could not verify CAT dial before Connect to {peer}: {e}"
+                            ));
+                        }
+                        wake();
+                        return;
+                    }
+                }
             }
             let gear = if narrow { "N1" } else { "G2" };
             let cmd = ControlCmd::Connect {

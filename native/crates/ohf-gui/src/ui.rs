@@ -389,7 +389,17 @@ impl OhfGuiApp {
         }
         self.live_nodes_last_url = base_url.clone();
         self.live_nodes_fetched_at = Some(std::time::Instant::now());
-        self.live_nodes.lock().unwrap().error = None;
+        {
+            let mut g = self.live_nodes.lock().unwrap();
+            g.error = None;
+            if url_changed {
+                g.nodes.clear();
+                g.online = 0;
+                g.idle = 0;
+                g.in_qso = 0;
+                g.fetched_utc = None;
+            }
+        }
         let slot = Arc::clone(&self.live_nodes);
         let loading = Arc::clone(&self.live_nodes_loading);
         let ctx_c = ctx.clone();
@@ -400,8 +410,12 @@ impl OhfGuiApp {
                 }
                 Err(err) => {
                     let mut g = slot.lock().unwrap();
-                    g.error = Some(err);
+                    g.nodes.clear();
                     g.online = 0;
+                    g.idle = 0;
+                    g.in_qso = 0;
+                    g.fetched_utc = None;
+                    g.error = Some(err);
                 }
             }
             loading.store(false, Ordering::SeqCst);
@@ -426,8 +440,12 @@ impl OhfGuiApp {
                     || cfg.responder_nodes_url.trim().is_empty()
                     || ohf_app::config::is_valid_ml_telemetry_url(&cfg.responder_nodes_url),
                 !cfg.responder_enabled
-                    || ohf_app::validate_responder_schedule(&cfg.responder_schedule, active_prof)
-                        .is_ok(),
+                    || ohf_app::validate_responder_schedule(
+                        &cfg.responder_schedule,
+                        active_prof,
+                        cfg.narrow_only,
+                    )
+                    .is_ok(),
             )
         };
         self.tx_expire_err.is_none()
@@ -1512,6 +1530,20 @@ impl OhfGuiApp {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("ohf2800.org")
                     .to_owned();
+                let (active_prof, enforce_bp, narrow_locked) = {
+                    let st = self.ctrl.state.lock().unwrap();
+                    (
+                        st.active_bandplan().profile.clone(),
+                        st.link_status
+                            .as_ref()
+                            .map(|ls| ls.enforce_bandplan)
+                            .unwrap_or(st.config.enforce_bandplan),
+                        st.link_status
+                            .as_ref()
+                            .is_some_and(|ls| ls.narrow_locked)
+                            || st.config.narrow_only,
+                    )
+                };
                 let can_qsy_connect = daemon_connected && fast_qso_in_flight.is_none();
                 let mut picked_node: Option<ohf_app::LiveNodeEntry> = None;
                 let mut want_refresh = false;
@@ -1559,6 +1591,8 @@ impl OhfGuiApp {
                             ui.label(
                                 RichText::new(if nodes_busy {
                                     "Fetching live ACDS nodes..."
+                                } else if nodes_snap.error.is_some() {
+                                    "Click Refresh to retry."
                                 } else {
                                     "No ACDS responder nodes reported in last 24h."
                                 })
@@ -1580,7 +1614,23 @@ impl OhfGuiApp {
                                         } else {
                                             "IDLE"
                                         };
-                                        let col = if !n.online {
+                                        let policy_block: Option<String> = if !n.is_narrow()
+                                            && narrow_locked
+                                        {
+                                            Some(
+                                                "Wide (OHF2800) node blocked: Narrow Only lock is enabled in Setup."
+                                                    .into(),
+                                            )
+                                        } else {
+                                            ohf_app::validate_live_node_dial(
+                                                &active_prof,
+                                                enforce_bp,
+                                                n.dial_hz,
+                                                n.is_narrow(),
+                                            )
+                                            .err()
+                                        };
+                                        let col = if policy_block.is_some() || !n.online {
                                             Color32::from_rgb(145, 155, 168)
                                         } else if n.is_in_qso() {
                                             Color32::from_rgb(255, 200, 110)
@@ -1593,20 +1643,27 @@ impl OhfGuiApp {
                                             "{:<9} {:>4} {:>7.4} MHz  {:<7} [{state_s}]  {note_trunc}",
                                             n.callsign, n.band, mhz, mode_s,
                                         );
-                                        let tip = format!(
-                                            "{}QSY to {mhz:.4} MHz ({mode_s}) & Connect to {}\nCmds: {}{}",
-                                            if n.online { "1-click " } else { "Last seen offline — click to " },
-                                            n.callsign,
-                                            n.commands.join(", "),
-                                            if n.schedule_note.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!("\nSchedule: {}", n.schedule_note)
-                                            }
-                                        );
+                                        let tip = if let Some(ref reason) = policy_block {
+                                            format!(
+                                                "Blocked by active bandplan ({}): {reason}",
+                                                active_prof.id
+                                            )
+                                        } else {
+                                            format!(
+                                                "{}QSY to {mhz:.4} MHz ({mode_s}) & Connect to {}\nCmds: {}{}",
+                                                if n.online { "1-click " } else { "Last seen offline — click to " },
+                                                n.callsign,
+                                                n.commands.join(", "),
+                                                if n.schedule_note.is_empty() {
+                                                    String::new()
+                                                } else {
+                                                    format!("\nSchedule: {}", n.schedule_note)
+                                                }
+                                            )
+                                        };
                                         let clicked = ui
                                             .add_enabled(
-                                                can_qsy_connect && n.dial_hz >= 1_800_000,
+                                                can_qsy_connect && policy_block.is_none(),
                                                 egui::Button::selectable(
                                                     false,
                                                     RichText::new(row)
@@ -5479,9 +5536,11 @@ impl OhfGuiApp {
                                         .hint_text("03:00=80m ACDS,14:00=20m ACDS"),
                                 );
                             });
-                            if let Err(sched_err) =
-                                ohf_app::validate_responder_schedule(&cfg.responder_schedule, bp_prof)
-                            {
+                            if let Err(sched_err) = ohf_app::validate_responder_schedule(
+                                &cfg.responder_schedule,
+                                bp_prof,
+                                cfg.narrow_only,
+                            ) {
                                 ui.label(
                                     RichText::new(sched_err)
                                         .size(10.0)

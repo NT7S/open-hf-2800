@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::process::Command;
 
-use ohf_proto::{BandplanProfile, EmissionMode, UnattendedRule};
+use ohf_proto::{BandplanProfile, CallingMode, EmissionMode, EnforcementTier, UnattendedRule};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LIVE_NODES_URL: &str = "https://ohf2800.org";
@@ -162,8 +162,13 @@ pub fn fetch_live_nodes(base_url: &str) -> Result<LiveNodesSnapshot, String> {
     parse_live_nodes_json(&body)
 }
 
-/// Validate a Setup UTC band schedule string (`"03:00=80m ACDS,14:00=20m ACDS"`) against `profile`.
-pub fn validate_responder_schedule(raw: &str, profile: &BandplanProfile) -> Result<(), String> {
+/// Validate a Setup UTC band schedule string (`"03:00=80m ACDS,14:00=20m ACDS"`) against `profile`
+/// and unattended ACDS rules so operators cannot save a schedule that QSYs into forbidden segments.
+pub fn validate_responder_schedule(
+    raw: &str,
+    profile: &BandplanProfile,
+    narrow_locked: bool,
+) -> Result<(), String> {
     let trimmed_all = raw.trim();
     if trimmed_all.is_empty() {
         return Ok(());
@@ -201,14 +206,168 @@ pub fn validate_responder_schedule(raw: &str, profile: &BandplanProfile) -> Resu
         if tgt.is_empty() {
             return Err(format!("Missing target after '=' in '{entry}'"));
         }
-        if profile.resolve_calling_preset(tgt).is_none()
-            && crate::adif::parse_qsy_input_hz(tgt).is_none()
-        {
+        if let Some((dial_hz, mode)) = profile.resolve_calling_preset(tgt) {
+            let is_narrow = mode == CallingMode::Narrow;
+            if !is_narrow && narrow_locked {
+                return Err(format!(
+                    "Target '{tgt}' is Wide, but Narrow Only lock is enabled"
+                ));
+            }
+            let st = evaluate_acds_compliance(profile, Some(dial_hz), true, is_narrow, None);
+            let ok = if is_narrow {
+                st.level == AcdsComplianceLevel::OkNarrow
+            } else {
+                st.level == AcdsComplianceLevel::OkWide
+            };
+            if !ok {
+                return Err(format!(
+                    "Target '{tgt}' is not permitted for unattended ACDS in {}: {}",
+                    profile.id, st.detail
+                ));
+            }
+        } else if let Some(hz) = crate::adif::parse_qsy_input_hz(tgt) {
+            let st = evaluate_acds_compliance(profile, Some(hz), true, narrow_locked, None);
+            if st.level == AcdsComplianceLevel::Blocked {
+                return Err(format!(
+                    "Target '{tgt}' is not permitted for unattended ACDS in {}: {}",
+                    profile.id, st.detail
+                ));
+            }
+        } else {
             return Err(format!(
                 "Target '{tgt}' is not a known preset in profile '{}' or a valid MHz frequency",
                 profile.id
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validate a remote Live ACDS Node's advertised `(dial_hz, narrow)` against the operator's active
+/// bandplan profile before allowing 1-click QSY & Connect. Rejects out-of-band frequencies,
+/// phone/CW-only segments, keep-out segments, off-channel 60m frequencies, and disallowed widths.
+pub fn validate_live_node_dial(
+    profile: &BandplanProfile,
+    enforce_bandplan: bool,
+    dial_hz: u64,
+    narrow: bool,
+) -> Result<(), String> {
+    if dial_hz < 1_800_000 {
+        return Err("Live node dial frequency is missing or below 1.8 MHz.".into());
+    }
+    let dial = dial_hz as f64;
+    let bw_hz = if narrow {
+        profile.rules.narrow_max_bw_hz as f64
+    } else {
+        profile.rules.wide_max_bw_hz as f64
+    };
+    let center = dial + f64::from(ohf_proto::USB_CARRIER_HZ);
+    let lo = center - 0.5 * bw_hz;
+    let hi = center + 0.5 * bw_hz;
+    let mode_label = if narrow { "OHF500" } else { "OHF2800" };
+
+    let mut matched_band = false;
+    for band in &profile.bands {
+        let b_lo = band.edges_hz[0] as f64;
+        let b_hi = band.edges_hz[1] as f64;
+        if lo >= b_lo - 1.0 && hi <= b_hi + 1.0 {
+            matched_band = true;
+        }
+        let overlaps_band = (dial >= b_lo && dial <= b_hi) || (hi > b_lo && lo < b_hi);
+        if !overlaps_band {
+            continue;
+        }
+
+        if !band.channels.is_empty() {
+            let in_channel = band
+                .channels
+                .iter()
+                .any(|ch| lo >= (ch.lo_hz as f64 - 10.0) && hi <= (ch.hi_hz as f64 + 10.0));
+            if !in_channel
+                && (band.channel_enforcement == EnforcementTier::Legal || enforce_bandplan)
+            {
+                let note = if band.channel_note.is_empty() {
+                    format!("outside authorized {} channels in {}", band.band, profile.name)
+                } else {
+                    band.channel_note.clone()
+                };
+                return Err(format!(
+                    "{:.4} MHz ({mode_label}) blocked by {}: {note}",
+                    dial / 1e6,
+                    profile.id
+                ));
+            }
+        }
+
+        for seg in &band.segments {
+            let s_lo = seg.lo_hz as f64;
+            let s_hi = seg.hi_hz as f64;
+            if !(hi > s_lo && lo < s_hi) {
+                continue;
+            }
+            if !seg.modes.is_empty() && !seg.modes.contains(&EmissionMode::Data) {
+                let note = if seg.note.is_empty() {
+                    format!(
+                        "data emission is not authorized in {} {:.3}-{:.3} MHz",
+                        band.band,
+                        s_lo / 1e6,
+                        s_hi / 1e6
+                    )
+                } else {
+                    seg.note.clone()
+                };
+                return Err(format!(
+                    "{:.4} MHz ({mode_label}) blocked by {}: {note}",
+                    dial / 1e6,
+                    profile.id
+                ));
+            }
+            if seg.max_bw_hz == 0 {
+                let note = if seg.note.is_empty() {
+                    format!(
+                        "{} {:.3}-{:.3} MHz is a CW/beacon keep-out segment",
+                        band.band,
+                        s_lo / 1e6,
+                        s_hi / 1e6
+                    )
+                } else {
+                    seg.note.clone()
+                };
+                return Err(format!(
+                    "{:.4} MHz ({mode_label}) blocked by {}: {note}",
+                    dial / 1e6,
+                    profile.id
+                ));
+            }
+            if bw_hz > seg.max_bw_hz as f64 + 10.0
+                && (seg.enforcement == EnforcementTier::Legal || enforce_bandplan)
+            {
+                let note = if seg.note.is_empty() {
+                    format!(
+                        "{} {:.3}-{:.3} MHz limits bandwidth to <={} Hz",
+                        band.band,
+                        s_lo / 1e6,
+                        s_hi / 1e6,
+                        seg.max_bw_hz
+                    )
+                } else {
+                    seg.note.clone()
+                };
+                return Err(format!(
+                    "{:.4} MHz ({mode_label}) blocked by {}: {note}",
+                    dial / 1e6,
+                    profile.id
+                ));
+            }
+        }
+    }
+
+    if !matched_band {
+        return Err(format!(
+            "{:.4} MHz ({mode_label}) is outside authorized amateur bands in {}.",
+            dial / 1e6,
+            profile.name
+        ));
     }
     Ok(())
 }
@@ -518,9 +677,36 @@ mod tests {
         assert!(fetch_live_nodes("https://evil.com@ohf2800.org").is_err());
 
         let us = ohf_proto::builtin_profile("us-fcc").unwrap();
-        assert!(validate_responder_schedule("03:00=80m ACDS, 14:00=20m ACDS", &us).is_ok());
-        assert!(validate_responder_schedule("03:00=80m ACDS, 03:00=20m ACDS", &us).is_err());
-        assert!(validate_responder_schedule("03:00=40m ACDS", &us).is_err());
-        assert!(validate_responder_schedule("bad format", &us).is_err());
+        assert!(validate_responder_schedule("03:00=80m ACDS, 14:00=20m ACDS", &us, false).is_ok());
+        assert!(validate_responder_schedule("03:00=80m ACDS, 03:00=20m ACDS", &us, false).is_err());
+        assert!(validate_responder_schedule("03:00=40m ACDS", &us, false).is_err());
+        assert!(validate_responder_schedule("bad format", &us, false).is_err());
+        // Attended Wide presets, phone segments, and out-of-band frequencies must be rejected
+        assert!(validate_responder_schedule("14:00=20m", &us, false).is_err());
+        assert!(validate_responder_schedule("14:00=14.250", &us, false).is_err());
+        assert!(validate_responder_schedule("14:00=11.000", &us, false).is_err());
+        // Wide ACDS preset rejected when Narrow Only lock is enabled; Narrow ACDS still allowed
+        assert!(validate_responder_schedule("14:00=20m ACDS", &us, true).is_err());
+        assert!(validate_responder_schedule("14:00=30m N-ACDS", &us, true).is_ok());
+    }
+
+    #[test]
+    fn validate_live_node_dial_blocks_phone_keepout_and_out_of_band() {
+        let us = ohf_proto::builtin_profile("us-fcc").unwrap();
+        let eu = ohf_proto::builtin_profile("iaru-r1").unwrap();
+        let unr = ohf_proto::builtin_profile("unrestricted").unwrap();
+
+        assert!(validate_live_node_dial(&us, false, 14_107_000, false).is_ok());
+        assert!(validate_live_node_dial(&us, false, 10_142_000, true).is_ok());
+        assert!(validate_live_node_dial(&us, false, 7_200_000, false).is_err());
+        assert!(validate_live_node_dial(&us, false, 3_605_000, false).is_err());
+        assert!(validate_live_node_dial(&us, false, 11_000_000, false).is_err());
+        assert!(validate_live_node_dial(&us, false, 14_099_000, true).is_err());
+
+        assert!(validate_live_node_dial(&eu, false, 3_605_000, false).is_ok());
+        assert!(validate_live_node_dial(&eu, false, 11_000_000, false).is_err());
+
+        assert!(validate_live_node_dial(&unr, false, 14_107_000, false).is_ok());
+        assert!(validate_live_node_dial(&unr, false, 11_000_000, false).is_err());
     }
 }

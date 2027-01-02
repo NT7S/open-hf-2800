@@ -408,14 +408,35 @@ impl CatPoller {
             return false;
         }
         let mut st = lock_tolerant(&self.state);
-        let ok = self.ptt.set_dial_freq_hz(freq_hz);
-        if ok {
-            st.freq_hz = Some(freq_hz);
+        if !self.ptt.set_dial_freq_hz(freq_hz) {
+            return false;
+        }
+        // Confirm the transceiver actually moved via CAT readback rather than blindly caching
+        // the requested frequency (e.g. Kenwood `FA` writes return on flush with no ACK).
+        let mut readback: Option<f64> = None;
+        for delay_ms in [0u64, 50, 100] {
+            if delay_ms > 0 {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            if let Some(actual) = self.ptt.get_dial_freq_hz() {
+                readback = Some(actual);
+                if (actual - freq_hz).abs() <= 100.0 {
+                    st.freq_hz = Some(actual);
+                    st.fails = 0;
+                    st.next_poll =
+                        Instant::now() + Duration::from_secs_f64(self.interval_sec.min(0.25));
+                    self.store_cached_freq(st.freq_hz);
+                    return true;
+                }
+            }
+        }
+        if let Some(actual) = readback {
+            st.freq_hz = Some(actual);
             st.fails = 0;
-            st.next_poll = Instant::now() + Duration::from_secs_f64(self.interval_sec.min(0.25));
             self.store_cached_freq(st.freq_hz);
         }
-        ok
+        st.next_poll = Instant::now();
+        false
     }
 
     pub fn status(&self) -> CatStatusSnapshot {
@@ -1899,6 +1920,42 @@ mod tests {
 
         assert!(qsy_thread.join().unwrap());
         assert_eq!(poller.cached_freq_hz(), Some(7_088_000.0));
+    }
+
+    #[test]
+    fn cat_poller_set_freq_rejects_unconfirmed_qsy_and_preserves_actual_dial() {
+        struct StuckCatDriver {
+            actual_freq: Mutex<f64>,
+        }
+        impl PttDriver for StuckCatDriver {
+            fn supports_cat(&self) -> bool {
+                true
+            }
+            fn set_ptt(&self, _on: bool) -> Result<bool, PttError> {
+                Ok(true)
+            }
+            fn get_dial_freq_hz(&self) -> Option<f64> {
+                Some(*self.actual_freq.lock().unwrap())
+            }
+            fn set_dial_freq_hz(&self, _freq_hz: f64) -> bool {
+                // Simulates a CAT write (e.g. Kenwood FA flush) returning true while rig stays put.
+                true
+            }
+        }
+        let drv = Arc::new(StuckCatDriver {
+            actual_freq: Mutex::new(14_107_000.0),
+        });
+        let poller = CatPoller::new(drv);
+        assert_eq!(poller.refresh(false), Some(14_107_000.0));
+        assert!(
+            !poller.set_freq(7_088_000.0, false),
+            "CatPoller::set_freq must return false when CAT readback stays on old dial"
+        );
+        assert_eq!(
+            poller.cached_freq_hz(),
+            Some(14_107_000.0),
+            "CatPoller must preserve actual readback dial instead of caching unconfirmed frequency"
+        );
     }
 
     /// PR #97 final review: when `inner.set_ptt(true)` returns `Ok(false)` (unconfirmed key), the
