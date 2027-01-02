@@ -428,6 +428,9 @@ pub fn execute_schedule_qsy(engine: &OpenHFLinkEngine, target: &str) -> Result<S
     let enforce_bp = engine.is_enforce_bandplan();
     let (dial_hz, narrow, label) =
         resolve_and_check_schedule_target(target, &prof, enforce_bp, st.narrow_locked)?;
+    if !engine.backend().has_live_cat_freq() || st.cat_live != Some(true) {
+        return Err("automated schedule QSY requires live CAT control".into());
+    }
 
     if narrow {
         // PR #97 safety ordering: tighten to narrow BEFORE QSY, revert if CAT fails or mismatches.
@@ -2977,6 +2980,7 @@ mod tests {
         let hub = SimChannelHub::new();
         let rig = hub.attach("NT7S-10");
         rig.set_cat_freq(Some(14_107_000.0), true);
+        let rig_handle = Arc::clone(&rig);
 
         let mut cfg = EngineConfig::new("NT7S-10");
         cfg.cw_id_enabled = false;
@@ -3014,6 +3018,27 @@ mod tests {
         execute_schedule_qsy(&eng, "10.142").expect("raw 10.142 MHz narrow ACDS should succeed");
         assert_eq!(eng.get_status().dial_freq_hz, Some(10_142_000.0));
         assert!(eng.get_status().narrow_only);
+
+        // Return to 20m ACDS Wide, then drop live CAT: schedule QSY to 30m N-ACDS must fail
+        // WITHOUT mutating either the dial frequency or narrow_only mode.
+        execute_schedule_qsy(&eng, "20m ACDS").expect("20m ACDS should succeed");
+        assert_eq!(eng.get_status().dial_freq_hz, Some(14_107_000.0));
+        assert!(!eng.get_status().narrow_only);
+        rig_handle.set_cat_freq(Some(14_107_000.0), false);
+        let err_nocat = execute_schedule_qsy(&eng, "30m N-ACDS").unwrap_err();
+        assert!(
+            err_nocat.contains("live CAT"),
+            "expected live CAT error, got: {err_nocat}"
+        );
+        assert_eq!(
+            eng.get_status().dial_freq_hz,
+            Some(14_107_000.0),
+            "offline CAT schedule QSY must not move stored dial"
+        );
+        assert!(
+            !eng.get_status().narrow_only,
+            "offline CAT schedule QSY must not mutate narrow_only"
+        );
     }
 
     #[test]
