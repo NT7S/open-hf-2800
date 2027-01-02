@@ -208,8 +208,15 @@ pub struct CallingPreset {
     pub mode: CallingMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carrier_hz: Option<f64>,
+    /// True if this preset targets an Automatically Controlled Digital Station (ACDS / unattended) subband.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub acds: bool,
     #[serde(default)]
     pub note: String,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -611,27 +618,49 @@ impl BandplanProfile {
                 return Some((preset.dial_hz as f64, preset.mode));
             }
         }
-        // 2. Band + optional narrow/wide suffix (e.g. "80mn" / "80mnarrow" / "80mwide" / "80m")
-        let (band_key, want_mode) = if let Some(b) = clean.strip_suffix("narrow") {
-            (b, Some(CallingMode::Narrow))
+        // 2. Band + optional acds/narrow/wide suffix (e.g. "20macds", "30mnacds", "80mn", "80mwide", "80m")
+        let (band_key, want_acds, want_mode) = if let Some(b) = clean.strip_suffix("nacds") {
+            (b, true, Some(CallingMode::Narrow))
+        } else if let Some(b) = clean.strip_suffix("wacds") {
+            (b, true, Some(CallingMode::Wide))
+        } else if let Some(b) = clean.strip_suffix("acds") {
+            (b, true, None)
+        } else if let Some(b) = clean.strip_suffix("narrow") {
+            (b, false, Some(CallingMode::Narrow))
         } else if let Some(b) = clean.strip_suffix("wide") {
-            (b, Some(CallingMode::Wide))
+            (b, false, Some(CallingMode::Wide))
         } else if clean.ends_with("mn") {
-            (&clean[..clean.len() - 1], Some(CallingMode::Narrow))
+            (&clean[..clean.len() - 1], false, Some(CallingMode::Narrow))
         } else if clean.ends_with("mw") {
-            (&clean[..clean.len() - 1], Some(CallingMode::Wide))
+            (&clean[..clean.len() - 1], false, Some(CallingMode::Wide))
         } else {
-            (clean.as_str(), None)
+            (clean.as_str(), false, None)
         };
         if let Some(band) = self
             .bands
             .iter()
             .find(|b| b.band.eq_ignore_ascii_case(band_key))
         {
+            if want_acds {
+                if let Some(m) = want_mode {
+                    if let Some(p) = band.calling.iter().find(|c| c.acds && c.mode == m) {
+                        return Some((p.dial_hz as f64, p.mode));
+                    }
+                }
+                if let Some(p) = band.calling.iter().find(|c| c.acds) {
+                    return Some((p.dial_hz as f64, p.mode));
+                }
+            }
             if let Some(m) = want_mode {
+                if let Some(p) = band.calling.iter().find(|c| !c.acds && c.mode == m) {
+                    return Some((p.dial_hz as f64, p.mode));
+                }
                 if let Some(p) = band.calling.iter().find(|c| c.mode == m) {
                     return Some((p.dial_hz as f64, p.mode));
                 }
+            }
+            if let Some(p) = band.calling.iter().find(|c| !c.acds) {
+                return Some((p.dial_hz as f64, p.mode));
             }
             if let Some(p) = band.calling.first() {
                 return Some((p.dial_hz as f64, p.mode));
@@ -1287,5 +1316,71 @@ mod tests {
             too_many_bands.bands.push(template_band.clone());
         }
         assert!(validate_profile(&too_many_bands).is_err());
+    }
+
+    #[test]
+    fn acds_presets_validate_inside_unattended_segments_across_all_regions() {
+        for id in ["us-fcc", "iaru-r2", "iaru-r1", "uk-rsgb", "iaru-r3", "unrestricted"] {
+            let prof = builtin_profile(id).unwrap();
+            let acds_presets: Vec<_> = prof
+                .all_calling_presets()
+                .into_iter()
+                .filter(|(_, p)| p.acds)
+                .collect();
+            assert!(
+                !acds_presets.is_empty(),
+                "{id} must define at least one ACDS preset"
+            );
+            // Global 20m Wide ACDS preset is 14.107 MHz everywhere
+            assert_eq!(
+                prof.resolve_calling_preset("20m acds"),
+                Some((14_107_000.0, CallingMode::Wide)),
+                "{id} 20m ACDS must resolve to 14.107 MHz Wide"
+            );
+            for (band, preset) in acds_presets {
+                let is_narrow = preset.mode == CallingMode::Narrow;
+                let carrier = preset.carrier_hz.unwrap_or(1500.0);
+                let half_bw = if is_narrow { 250.0 } else { 1375.0 };
+                let rf_lo = (preset.dial_hz as f64 + carrier - half_bw).round() as u64;
+                let rf_hi = (preset.dial_hz as f64 + carrier + half_bw).round() as u64;
+                let seg = band
+                    .segments
+                    .iter()
+                    .find(|s| rf_lo >= s.lo_hz && rf_hi <= s.hi_hz)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{id} ACDS preset '{}' ({} Hz, RF {}..{} Hz) does not sit inside a single segment",
+                            preset.label, preset.dial_hz, rf_lo, rf_hi
+                        )
+                    });
+                if is_narrow {
+                    assert!(
+                        matches!(
+                            seg.unattended,
+                            UnattendedRule::Wide | UnattendedRule::NarrowInterrogation
+                        ),
+                        "{id} Narrow ACDS preset '{}' landed in {:?} segment",
+                        preset.label,
+                        seg.unattended
+                    );
+                    assert!(seg.max_bw_hz >= 500, "{id} Narrow ACDS preset '{}' max_bw < 500", preset.label);
+                } else {
+                    assert_eq!(
+                        seg.unattended,
+                        UnattendedRule::Wide,
+                        "{id} Wide ACDS preset '{}' must land in unattended=wide segment",
+                        preset.label
+                    );
+                    assert!(seg.max_bw_hz >= 2700, "{id} Wide ACDS preset '{}' max_bw < 2700", preset.label);
+                }
+            }
+        }
+        let us = builtin_profile("us-fcc").unwrap();
+        assert_eq!(us.resolve_calling_preset("80m acds"), Some((3_595_000.0, CallingMode::Wide)));
+        assert_eq!(us.resolve_calling_preset("30m acds"), Some((10_142_000.0, CallingMode::Narrow)));
+        let r1 = builtin_profile("iaru-r1").unwrap();
+        assert_eq!(r1.resolve_calling_preset("80m acds"), Some((3_605_000.0, CallingMode::Wide)));
+        assert_eq!(r1.resolve_calling_preset("80m n-acds"), Some((3_595_000.0, CallingMode::Narrow)));
+        assert_eq!(r1.resolve_calling_preset("30m acds"), Some((10_142_000.0, CallingMode::Narrow)));
     }
 }

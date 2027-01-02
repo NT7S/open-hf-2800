@@ -8,7 +8,7 @@ callsign_prefixes = ["VA", "VE", "VY", "VO", "XE", "XF", "PY", "LU", "CE", "HK",
 authority = "IARU Region 2 HF Band Plan (verify national regulations; US operators use us-fcc)"
 source_url = "https://www.iaru-r2.org/en/reference/band-plans/"
 effective_date = "2026-01-01"
-revision = "2026-12-19.2"
+revision = "2027-01-01"
 summary = "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
 
 [rules]
@@ -86,6 +86,13 @@ edges_hz = [3500000, 4000000]
   dial_hz = 3585000
   mode = "narrow"
   note = "500 Hz + OHFD (clear of 3.581 wide & 3.590 R1 ACDS)"
+
+  [[bands.calling]]
+  label = "80m ACDS"
+  dial_hz = 3595000
+  mode = "wide"
+  acds = true
+  note = "R2/Canada 80m Wide ACDS (3.570–3.600 MHz; nighttime regional NVIS)"
 
 [[bands]]
 band = "60m"
@@ -187,6 +194,13 @@ power_note = "WARC band (≤500 Hz narrowband digimodes, no telephony)"
   mode = "narrow"
   note = "500 Hz + OHFD (clear of FT8/FT4/JS8/WSPR/PSK31)"
 
+  [[bands.calling]]
+  label = "30m N-ACDS"
+  dial_hz = 10142000
+  mode = "narrow"
+  acds = true
+  note = "R2/Canada 30m Narrow ACDS (OHF500 ≤500 Hz; ISED RBR-4 ≤1 kHz)"
+
 [[bands]]
 band = "20m"
 edges_hz = [14000000, 14350000]
@@ -247,6 +261,13 @@ edges_hz = [14000000, 14350000]
   dial_hz = 14085000
   mode = "narrow"
   note = "500 Hz + OHFD (below 14.089 ACDS, clear of 14.145 wide)"
+
+  [[bands.calling]]
+  label = "20m ACDS"
+  dial_hz = 14107000
+  mode = "wide"
+  acds = true
+  note = "Global 20m Wide ACDS (IARU 14.101–14.112 MHz)"
 
 [[bands]]
 band = "17m"

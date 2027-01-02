@@ -2272,7 +2272,10 @@ fn uk_rsgb_2026_bandplan_and_60m_bandlet_traps() {
                     "us-fcc" => rule == ohf_proto::UnattendedRule::Wide,
                     _ => false,
                 };
-                if !matches!(band.band.as_str(), "6m" | "4m") && !preset.mode.is_narrow() {
+                if !matches!(band.band.as_str(), "6m" | "4m")
+                    && !preset.mode.is_narrow()
+                    && !preset.acds
+                {
                     let center = preset.dial_hz + 1500;
                     let half = 1250;
                     let lo = center - half;

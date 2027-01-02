@@ -11,6 +11,7 @@ mod kiss;
 mod ml_telemetry;
 mod ohfd;
 mod pskreporter;
+mod responder;
 mod telemetry_srv;
 mod winlink;
 
@@ -348,6 +349,35 @@ struct Cli {
     /// ML channel-busy policy mode: `classic` (fix11 rules default), `shadow` (log ML predictions alongside classic), or `ml` (active GBDT).
     #[arg(long, default_value = "classic")]
     busy_ml_mode: String,
+
+    /// Opt-in interactive ACDS Responder & BBS session host (off by default).
+    /// Greets inbound CONNECT peers, serves HELP/WX/QSL/TEST/BOARD/GET/BYE, enforces session caps,
+    /// and optionally runs external JSON-over-stdio plugins from `<data_dir>/responder_plugins.toml`.
+    #[arg(long = "responder", action = ArgAction::SetTrue, overrides_with = "no_responder")]
+    responder: bool,
+    #[arg(long = "no-responder", action = ArgAction::SetTrue, overrides_with = "responder")]
+    no_responder: bool,
+    /// Short station description advertised in responder greetings and Live Nodes heartbeats.
+    #[arg(long, default_value = "")]
+    responder_note: String,
+    /// Maximum Wide (OHF2800) responder session duration in seconds (default 600 = 10 min).
+    #[arg(long, default_value_t = crate::responder::DEFAULT_MAX_SESSION_SEC_WIDE)]
+    responder_max_wide_sec: u64,
+    /// Maximum Narrow (OHF500) responder session duration in seconds (default 900 = 15 min).
+    #[arg(long, default_value_t = crate::responder::DEFAULT_MAX_SESSION_SEC_NARROW)]
+    responder_max_narrow_sec: u64,
+    /// Idle auto-disconnect timeout in seconds during a responder session (default 60 s).
+    #[arg(long, default_value_t = crate::responder::DEFAULT_IDLE_DISCONNECT_SEC)]
+    responder_idle_sec: u64,
+    /// Optional idle-only UTC band schedule (e.g. `03:00=80m ACDS,14:00=20m ACDS`).
+    #[arg(long, default_value = "")]
+    responder_schedule: String,
+    /// Opt-in Live ACDS Nodes directory base URL (e.g. `https://ohf2800.org`; empty = disabled).
+    #[arg(long, default_value = "")]
+    responder_nodes_url: String,
+    /// Optional local text file read by the `WX` responder command (e.g. local BME280 sensor summary).
+    #[arg(long, default_value = "")]
+    responder_wx_file: String,
 }
 
 fn effective_save_failed_wavs(cli: &Cli) -> bool {
@@ -2211,6 +2241,78 @@ fn main() -> ExitCode {
             None
         };
 
+    let responder_svc: Option<Arc<responder::ResponderService>> =
+        if cli.responder && !cli.no_responder {
+            let schedule = match responder::parse_schedule_spec(&cli.responder_schedule) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ohf-modemd] Invalid --responder-schedule: {e}");
+                    Vec::new()
+                }
+            };
+            let data_dir = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800")
+                .map(|d| d.data_local_dir().to_path_buf())
+                .unwrap_or_else(|| PathBuf::from("./ohf_data"));
+            let nodes_token = std::env::var("OHF_NODES_TOKEN")
+                .or_else(|_| std::env::var("OHF_DIRECTORY_TOKEN"))
+                .unwrap_or_default();
+            let resp_cfg = responder::ResponderConfig {
+                enabled: true,
+                callsign: engine.local_callsign(),
+                grid: cli.grid.trim().to_owned(),
+                station_note: cli.responder_note.trim().to_owned(),
+                software_version: build_version(),
+                data_dir,
+                max_session_sec_wide: cli.responder_max_wide_sec.clamp(60, 7200),
+                max_session_sec_narrow: cli.responder_max_narrow_sec.clamp(60, 7200),
+                idle_disconnect_sec: cli.responder_idle_sec.clamp(15, 600),
+                local_wx_file: (!cli.responder_wx_file.trim().is_empty())
+                    .then(|| PathBuf::from(cli.responder_wx_file.trim())),
+                nodes_directory_url: cli.responder_nodes_url.trim().to_owned(),
+                nodes_directory_token: nodes_token.trim().to_owned(),
+                schedule,
+                simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+                ..responder::ResponderConfig::default()
+            };
+            let eng_qsy = Arc::clone(&engine);
+            let schedule_qsy_fn: responder::ScheduleQsyFn = Arc::new(move |target: &str| {
+                let st = eng_qsy.get_status();
+                let prof = resolve_profile_arg(&st.profile_id, None)
+                    .unwrap_or_else(|_| ohf_proto::builtin_profile("us-fcc").unwrap());
+                if let Some((dial_hz, mode)) = prof.resolve_calling_preset(target) {
+                    let narrow = mode == ohf_proto::CallingMode::Narrow;
+                    eng_qsy.set_narrow_only(narrow);
+                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
+                    if ok {
+                        Ok(format!(
+                            "{target} ({:.4} MHz, {})",
+                            actual_hz.unwrap_or(dial_hz) / 1e6,
+                            responder::calling_mode_label(mode)
+                        ))
+                    } else {
+                        Err(detail)
+                    }
+                } else {
+                    let hz = ohf_rig::parse_freq_input_hz(target)?;
+                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(hz);
+                    if ok {
+                        Ok(format!("{:.4} MHz", actual_hz.unwrap_or(hz) / 1e6))
+                    } else {
+                        Err(detail)
+                    }
+                }
+            });
+            let svc = responder::ResponderService::start(
+                Arc::clone(&engine),
+                resp_cfg,
+                Some(schedule_qsy_fn),
+            );
+            api.set_responder(Arc::clone(&svc));
+            Some(svc)
+        } else {
+            None
+        };
+
     let mut banner = format!(
         "[ohf-modemd] Callsign={} | Backend={} | PTT={} | Gear={}..{} | L2-API={}:{}",
         engine.local_callsign(),
@@ -2243,6 +2345,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref dc) = directory_client {
         banner.push_str(&format!(" | Directory={}", dc.base_url()));
+    }
+    if responder_svc.is_some() {
+        banner.push_str(" | Responder=active");
     }
     if ml_telem_enabled && ml_telemetry_svc.is_some() {
         banner.push_str(if ml_telem_audio {
@@ -2327,6 +2432,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref gw) = ack_gateway_svc {
         gw.signal_stop();
+    }
+    if let Some(ref r) = responder_svc {
+        r.stop();
     }
     engine.stop();
     if let Some(ref gw) = ack_gateway_svc {

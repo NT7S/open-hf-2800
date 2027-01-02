@@ -206,6 +206,7 @@ pub fn seed_demo_state(st: &mut AppState) {
         ml_acm_model_version: Some("gbdt-v2".into()),
         busy_ml_mode: Some("classic".into()),
         ml_busy_model_version: Some("busy-gbdt-v1".into()),
+        responder_enabled: false,
     });
     if let Some(ls) = st.link_status.clone() {
         st.coaching.on_link_status(&ls, std::time::Instant::now());

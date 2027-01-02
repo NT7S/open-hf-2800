@@ -430,6 +430,45 @@ pub struct ClientConfig {
     /// Channel-BUSY classifier mode: `"classic"` (deterministic fix11 default), `"shadow"` (log ML alongside classic), or `"ml"` (compiled GBDT with strong-signal guardrails).
     #[serde(default = "default_busy_ml_mode")]
     pub busy_ml_mode: String,
+
+    // Unattended ACDS Responder & BBS Host (v0.8.0)
+    /// Launch `ohf-modemd` in `--unattended` automatic-control regulatory mode (requires live CAT).
+    #[serde(default)]
+    pub unattended: bool,
+    /// Enable the interactive ACDS Responder & BBS session host (`--responder`, default OFF).
+    #[serde(default)]
+    pub responder_enabled: bool,
+    /// Short station note advertised in responder greetings and Live Nodes heartbeats.
+    #[serde(default)]
+    pub responder_note: String,
+    /// Maximum Wide (OHF2800) responder session duration in seconds (default 600 = 10 min).
+    #[serde(default = "default_responder_max_wide_sec")]
+    pub responder_max_wide_sec: u64,
+    /// Maximum Narrow (OHF500) responder session duration in seconds (default 900 = 15 min).
+    #[serde(default = "default_responder_max_narrow_sec")]
+    pub responder_max_narrow_sec: u64,
+    /// Idle auto-disconnect timeout in seconds during a responder session (default 60 s).
+    #[serde(default = "default_responder_idle_sec")]
+    pub responder_idle_sec: u64,
+    /// Optional idle-only UTC band schedule (e.g. `"03:00=80m ACDS,14:00=20m ACDS"`).
+    #[serde(default)]
+    pub responder_schedule: String,
+    /// Optional Live ACDS Nodes directory URL (e.g. `"https://ohf2800.org"`; blank = off).
+    #[serde(default)]
+    pub responder_nodes_url: String,
+    /// Optional local text file read by the `WX` responder command (e.g. local weather sensor summary).
+    #[serde(default)]
+    pub responder_wx_file: String,
+}
+
+fn default_responder_max_wide_sec() -> u64 {
+    600
+}
+fn default_responder_max_narrow_sec() -> u64 {
+    900
+}
+fn default_responder_idle_sec() -> u64 {
+    60
 }
 
 impl Default for ClientConfig {
@@ -555,6 +594,15 @@ impl Default for ClientConfig {
             ml_telemetry_url: default_ml_telemetry_url(),
             acm_mode: default_acm_mode(),
             busy_ml_mode: default_busy_ml_mode(),
+            unattended: false,
+            responder_enabled: false,
+            responder_note: String::new(),
+            responder_max_wide_sec: default_responder_max_wide_sec(),
+            responder_max_narrow_sec: default_responder_max_narrow_sec(),
+            responder_idle_sec: default_responder_idle_sec(),
+            responder_schedule: String::new(),
+            responder_nodes_url: String::new(),
+            responder_wx_file: String::new(),
         }
     }
 }
@@ -1281,6 +1329,19 @@ pub fn restart_required_settings_diff(
                 || !eq_trim(&launched.ml_telemetry_url, &current.ml_telemetry_url)))
     {
         changed.push("ML Telemetry");
+    }
+    if launched.unattended != current.unattended
+        || launched.responder_enabled != current.responder_enabled
+        || (current.responder_enabled
+            && (!eq_trim(&launched.responder_note, &current.responder_note)
+                || launched.responder_max_wide_sec != current.responder_max_wide_sec
+                || launched.responder_max_narrow_sec != current.responder_max_narrow_sec
+                || launched.responder_idle_sec != current.responder_idle_sec
+                || !eq_trim(&launched.responder_schedule, &current.responder_schedule)
+                || !eq_trim(&launched.responder_nodes_url, &current.responder_nodes_url)
+                || !eq_trim(&launched.responder_wx_file, &current.responder_wx_file)))
+    {
+        changed.push("Unattended / ACDS Responder");
     }
 
     changed

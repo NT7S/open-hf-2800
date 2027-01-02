@@ -9,6 +9,7 @@ pub mod testkit;
 pub mod coaching;
 pub mod config;
 pub mod diagnostics;
+pub mod nodes;
 pub mod ohfd_hop;
 pub mod ohfd_seq;
 pub mod parity;
@@ -66,6 +67,10 @@ pub use diagnostics::{
     export_diagnostics_bundle, export_diagnostics_bundle_to, format_plain_summary,
     reports_dir, write_diagnostics_bundle, DiagnosticReportInput, DiagnosticsSnapshot,
     ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
+};
+pub use nodes::{
+    evaluate_acds_compliance, fetch_live_nodes, parse_live_nodes_json, AcdsComplianceLevel,
+    AcdsComplianceStatus, LiveNodeEntry, LiveNodesSnapshot, DEFAULT_LIVE_NODES_URL,
 };
 pub use ohfd_hop::{
     classify_solar_period, coordinated_utc_slot, coordinated_utc_slot_ms, format_hop_dwell_label,
@@ -252,6 +257,7 @@ mod tests {
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         }
     }
 
@@ -654,6 +660,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         };
         st.apply_event(ServerEvent::LinkStatus(Box::new(status)));
         let ls = st.link_status.as_ref().expect("link_status populated");
@@ -1088,6 +1095,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         };
         st.link_status = Some(ls);
 
@@ -1741,6 +1749,7 @@ winlink_enabled = true
         ml_acm_model_version: None,
         busy_ml_mode: None,
         ml_busy_model_version: None,
+        responder_enabled: false,
         });
 
         let (conn, log) = FakeDaemon::spawn(|cmd| match cmd["cmd"].as_str().unwrap_or("") {

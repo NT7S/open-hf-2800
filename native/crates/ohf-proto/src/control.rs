@@ -345,6 +345,8 @@ pub enum ControlCmd {
     SetAcmMode { mode: String },
     /// Switch ML channel-busy policy mode live (`"classic"`, `"shadow"`, or `"ml"`).
     SetBusyMlMode { mode: String },
+    /// Query live ACDS Responder / BBS session host status (`--responder`).
+    ResponderStatus,
     Shutdown,
 }
 
@@ -807,6 +809,9 @@ pub struct LinkStatus {
     /// Compiled ML BUSY GBDT model version string (e.g. `"busy-gbdt-v1"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ml_busy_model_version: Option<String>,
+    /// True when the daemon was launched with `--responder` (interactive ACDS responder/BBS host).
+    #[serde(default)]
+    pub responder_enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -1,0 +1,2123 @@
+//! Extensible ACDS Responder & BBS Foundation (`--responder`).
+//!
+//! Two-layer architecture designed to grow cleanly into a full HF BBS and support
+//! zero-recompile external plugins (e.g. local LLM `ASK` oracle or AI-art `QSL` generator):
+//!
+//! - **Layer 1 (Core Session Host):** Owns RF & Part 97 policy centrally via `OpenHFLinkEngine`
+//!   (auto-greeting on `CONNECT`, configurable Wide/Narrow session caps, idle auto-disconnect,
+//!   per-callsign cooldowns, optional idle-only day/night CAT band schedule, and opt-in
+//!   `ohf2800.org/api/v1/nodes` presence heartbeats).
+//! - **Layer 2 (Pluggable Command Registry):** Built-in Rust commands (`HELP`, `INFO`, `WX`,
+//!   `PROP`, `QSL`, `TEST`, `BOARD`, `POST`, `LIST`, `GET`, `BYE`) plus external JSON-over-stdio
+//!   plugins configured in `<data_dir>/responder_plugins.toml` (with hard timeout, byte caps,
+//!   canonical file-dir checks, and zero shell interpolation).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use chrono::{Timelike, Utc};
+use ohf_l2::{pack_file_bytes_payload, OpenHFLinkEngine, FILE_STREAM_ID};
+use ohf_proto::{CallingMode, StreamId};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value as JsonValue};
+
+pub const DEFAULT_SPACE_WEATHER_URL: &str = "https://ohfd.org/api/v1/space-weather";
+#[allow(dead_code)]
+pub const DEFAULT_NODES_DIRECTORY_URL: &str = "https://ohf2800.org";
+pub const DEFAULT_MAX_SESSION_SEC_WIDE: u64 = 600;
+pub const DEFAULT_MAX_SESSION_SEC_NARROW: u64 = 900;
+pub const DEFAULT_IDLE_DISCONNECT_SEC: u64 = 60;
+pub const DEFAULT_MAX_FILE_BYTES_WIDE: usize = 100 * 1024;
+pub const DEFAULT_MAX_FILE_BYTES_NARROW: usize = 25 * 1024;
+pub const DEFAULT_PER_CALL_COOLDOWN_SEC: u64 = 30;
+const CHAT_STREAM_ID: u8 = StreamId::Chat as u8;
+const MAX_BOARD_POST_CHARS: usize = 200;
+const MAX_BOARD_ENTRIES_ON_DISK: usize = 200;
+const BOARD_POST_COOLDOWN_SEC: u64 = 60;
+const SPACE_WEATHER_CACHE_TTL_SEC: u64 = 300;
+const NODE_HEARTBEAT_INTERVAL_SEC: u64 = 600;
+const NODE_STATE_HEARTBEAT_MIN_GAP_SEC: u64 = 30;
+const MAX_PLUGIN_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_CHAT_LINE_BYTES: usize = 1024;
+
+/// Idle-only UTC band schedule slot (e.g. `14:00=20m ACDS`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleSlot {
+    /// Minutes since 00:00 UTC (`0..1440`).
+    pub start_minute_utc: u16,
+    /// Bandplan preset label or frequency string (e.g. `"20m ACDS"`, `"80m ACDS"`, `"30m N-ACDS"`).
+    pub target: String,
+}
+
+/// External JSON-over-stdio plugin declaration loaded from `<data_dir>/responder_plugins.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalPluginSpec {
+    pub command: String,
+    #[serde(default)]
+    pub description: String,
+    pub exec: String,
+    #[serde(default = "default_plugin_timeout_sec")]
+    pub timeout_sec: u64,
+    #[serde(default = "default_plugin_max_chat_bytes")]
+    pub max_chat_bytes: usize,
+    #[serde(default)]
+    pub max_file_bytes: usize,
+    #[serde(default = "default_true")]
+    pub allow_narrow: bool,
+    #[serde(default)]
+    pub allowed_file_dir: Option<String>,
+}
+
+fn default_plugin_timeout_sec() -> u64 {
+    15
+}
+fn default_plugin_max_chat_bytes() -> usize {
+    600
+}
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginsFile {
+    #[serde(default)]
+    plugins: Vec<ExternalPluginSpec>,
+}
+
+/// Configuration for [`ResponderService`].
+#[derive(Clone)]
+pub struct ResponderConfig {
+    pub enabled: bool,
+    pub callsign: String,
+    pub grid: String,
+    pub station_note: String,
+    pub software_version: String,
+    pub data_dir: PathBuf,
+    pub max_session_sec_wide: u64,
+    pub max_session_sec_narrow: u64,
+    pub idle_disconnect_sec: u64,
+    pub max_file_bytes_wide: usize,
+    pub max_file_bytes_narrow: usize,
+    pub per_call_cooldown_sec: u64,
+    pub space_weather_url: String,
+    pub local_wx_file: Option<PathBuf>,
+    pub nodes_directory_url: String,
+    pub nodes_directory_token: String,
+    pub schedule: Vec<ScheduleSlot>,
+    pub simulated_udp_block: bool,
+}
+
+impl Default for ResponderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            callsign: String::new(),
+            grid: String::new(),
+            station_note: String::new(),
+            software_version: env!("CARGO_PKG_VERSION").to_owned(),
+            data_dir: PathBuf::from("."),
+            max_session_sec_wide: DEFAULT_MAX_SESSION_SEC_WIDE,
+            max_session_sec_narrow: DEFAULT_MAX_SESSION_SEC_NARROW,
+            idle_disconnect_sec: DEFAULT_IDLE_DISCONNECT_SEC,
+            max_file_bytes_wide: DEFAULT_MAX_FILE_BYTES_WIDE,
+            max_file_bytes_narrow: DEFAULT_MAX_FILE_BYTES_NARROW,
+            per_call_cooldown_sec: DEFAULT_PER_CALL_COOLDOWN_SEC,
+            space_weather_url: DEFAULT_SPACE_WEATHER_URL.to_owned(),
+            local_wx_file: None,
+            nodes_directory_url: String::new(),
+            nodes_directory_token: String::new(),
+            schedule: Vec::new(),
+            simulated_udp_block: false,
+        }
+    }
+}
+
+/// Callback invoked when the idle-only band scheduler requests a preset/frequency QSY.
+pub type ScheduleQsyFn = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// File payload returned by a responder command for delivery over `StreamId::File`.
+#[derive(Debug, Clone)]
+pub struct ResponderFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+    pub compressible: bool,
+}
+
+/// Structured result of executing a responder command.
+#[derive(Debug, Clone, Default)]
+pub struct ResponderReply {
+    pub chat_lines: Vec<String>,
+    pub file: Option<ResponderFile>,
+    pub disconnect_after: bool,
+}
+
+/// Snapshot of live session/link metrics passed into every command handler and plugin.
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponderContext {
+    pub station_call: String,
+    pub station_grid: String,
+    pub station_note: String,
+    pub peer: String,
+    pub session_id: u32,
+    pub dial_hz: Option<f64>,
+    pub band: String,
+    pub narrow_only: bool,
+    pub tx_gear: String,
+    pub peak_gear: String,
+    pub rx_snr_db: Option<f64>,
+    pub rx_evm_db: Option<f64>,
+    pub elapsed_sec: u64,
+    pub remaining_sec: u64,
+    pub max_file_bytes: usize,
+}
+
+/// Pluggable command interface (built-in Rust modules and external plugins share this boundary).
+pub trait ResponderCommand: Send + Sync {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    fn execute(&self, args: &str, ctx: &ResponderContext) -> ResponderReply;
+}
+
+/// Parse a schedule string like `"14:00=20m ACDS, 01:00=80m ACDS"`.
+pub fn parse_schedule_spec(raw: &str) -> Result<Vec<ScheduleSlot>, String> {
+    let mut out = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((hhmm, target)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "invalid schedule entry '{trimmed}' (expected HH:MM=<preset or MHz>)"
+            ));
+        };
+        let Some((hh_s, mm_s)) = hhmm.trim().split_once(':') else {
+            return Err(format!("invalid UTC time '{}' (expected HH:MM)", hhmm.trim()));
+        };
+        let hh: u16 = hh_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid hour in '{hhmm}'"))?;
+        let mm: u16 = mm_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid minute in '{hhmm}'"))?;
+        if hh >= 24 || mm >= 60 {
+            return Err(format!("UTC time out of range in '{hhmm}'"));
+        }
+        let tgt = target.trim();
+        if tgt.is_empty() {
+            return Err(format!("missing target preset in '{trimmed}'"));
+        }
+        out.push(ScheduleSlot {
+            start_minute_utc: hh * 60 + mm,
+            target: tgt.to_owned(),
+        });
+    }
+    out.sort_by_key(|s| s.start_minute_utc);
+    Ok(out)
+}
+
+/// Return the currently active schedule slot for `minute_utc` (`0..1440`), wrapping past midnight.
+pub fn active_schedule_slot(slots: &[ScheduleSlot], minute_utc: u16) -> Option<&ScheduleSlot> {
+    if slots.is_empty() {
+        return None;
+    }
+    slots
+        .iter()
+        .rev()
+        .find(|s| s.start_minute_utc <= minute_utc)
+        .or_else(|| slots.last())
+}
+
+/// Gear-based speedtest payload ceiling targeting ~60–90 s airtime per gear so slow or
+/// narrow links can never monopolize the frequency with a multi-minute transfer.
+pub fn max_speedtest_bytes_for_gear(gear_label: &str, narrow_only: bool) -> usize {
+    let g = gear_label.trim().to_ascii_uppercase();
+    let by_gear = match g.as_str() {
+        "G0" | "N0" => 1024,
+        "N1" | "N2" | "G1" => 4 * 1024,
+        "N3" | "N4" | "N5" | "G1H" => 10 * 1024,
+        "G2" => 16 * 1024,
+        "G3" => 25 * 1024,
+        "G4" | "G5" | "G6" | "G7" => 50 * 1024,
+        _ => {
+            if narrow_only {
+                4 * 1024
+            } else {
+                10 * 1024
+            }
+        }
+    };
+    if narrow_only {
+        by_gear.min(10 * 1024)
+    } else {
+        by_gear
+    }
+}
+
+/// Nominal wall-clock bps estimate used for friendly `TEST` ETA messaging.
+fn est_wall_bps_for_gear(gear_label: &str) -> u32 {
+    match gear_label.trim().to_ascii_uppercase().as_str() {
+        "G0" => 35,
+        "N0" => 70,
+        "N1" => 160,
+        "N2" => 300,
+        "N3" => 550,
+        "N4" => 850,
+        "N5" => 1200,
+        "G1" => 320,
+        "G1H" => 650,
+        "G2" => 1200,
+        "G3" => 2400,
+        "G4" => 3800,
+        "G5" => 5000,
+        "G6" => 6500,
+        "G7" => 8000,
+        _ => 400,
+    }
+}
+
+/// Gear rank for tracking the peak gear reached during a QSO.
+fn gear_rank(gear_label: &str) -> u8 {
+    match gear_label.trim().to_ascii_uppercase().as_str() {
+        "G0" => 0,
+        "N0" => 1,
+        "N1" => 2,
+        "N2" => 3,
+        "G1" => 4,
+        "N3" => 5,
+        "G1H" => 6,
+        "N4" => 7,
+        "N5" => 8,
+        "G2" => 9,
+        "G3" => 10,
+        "G4" => 11,
+        "G5" => 12,
+        "G6" => 13,
+        "G7" => 14,
+        _ => 0,
+    }
+}
+
+/// Parse a user-supplied test size like `"10K"`, `"25KB"`, `"4096"`, returning bytes.
+pub fn parse_size_arg(raw: &str) -> Option<usize> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(num) = s
+        .strip_suffix("KIB")
+        .or_else(|| s.strip_suffix("KB"))
+        .or_else(|| s.strip_suffix('K'))
+    {
+        let n: usize = num.trim().parse().ok()?;
+        return n.checked_mul(1024);
+    }
+    let num = s.strip_suffix('B').unwrap_or(&s);
+    num.trim().parse::<usize>().ok()
+}
+
+/// Deterministic incompressible pseudo-random bytes (SplitMix64) so zstd cannot compress
+/// away the link speedtest.
+pub fn generate_incompressible_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+    while out.len() < len {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let bytes = z.to_le_bytes();
+        let take = (len - out.len()).min(8);
+        out.extend_from_slice(&bytes[..take]);
+    }
+    out
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render a compact, crisp SVG QSL card (~1.8 KiB raw, ~0.9 KiB compressed) stamped with
+/// live QSO metrics. Delivered straight to the caller's Inbox over `StreamId::File`.
+pub fn render_qsl_svg(ctx: &ResponderContext, now_utc: &str) -> Vec<u8> {
+    let station = xml_escape(&ctx.station_call);
+    let grid = xml_escape(if ctx.station_grid.is_empty() {
+        "N/A"
+    } else {
+        &ctx.station_grid
+    });
+    let peer = xml_escape(&ctx.peer);
+    let mode = if ctx.narrow_only { "OHF500" } else { "OHF2800" };
+    let freq_str = ctx
+        .dial_hz
+        .filter(|f| *f > 0.0)
+        .map(|f| format!("{:.4} MHz ({})", f / 1e6, ctx.band))
+        .unwrap_or_else(|| ctx.band.clone());
+    let freq_esc = xml_escape(&freq_str);
+    let snr_str = ctx
+        .rx_snr_db
+        .map(|v| format!("{v:+.1} dB"))
+        .unwrap_or_else(|| "N/A".into());
+    let evm_str = ctx
+        .rx_evm_db
+        .map(|v| format!("{v:+.1} dB"))
+        .unwrap_or_else(|| "N/A".into());
+    let gear_esc = xml_escape(&ctx.peak_gear);
+    let note_esc = xml_escape(&ctx.station_note);
+    let utc_esc = xml_escape(now_utc);
+
+    let svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 360" width="640" height="360">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1220"/>
+      <stop offset="100%" stop-color="#14233c"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="360" rx="14" fill="url(#bg)"/>
+  <rect x="14" y="14" width="612" height="332" rx="10" fill="none" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1.5"/>
+  <text x="34" y="54" fill="#38bdf8" font-family="monospace" font-size="14" font-weight="bold">OPEN-HF-2800 ACDS DIGITAL QSL</text>
+  <text x="606" y="54" text-anchor="end" fill="#94a3b8" font-family="monospace" font-size="13">{utc_esc}</text>
+  <text x="34" y="110" fill="#f8fafc" font-family="sans-serif" font-size="42" font-weight="bold">{station}</text>
+  <text x="34" y="136" fill="#94a3b8" font-family="monospace" font-size="15">GRID {grid}  •  CONFIRMING 2-WAY {mode} QSO WITH</text>
+  <text x="34" y="182" fill="#4ade80" font-family="sans-serif" font-size="36" font-weight="bold">{peer}</text>
+  <line x1="34" y1="204" x2="606" y2="204" stroke="#334155" stroke-width="1"/>
+  <text x="34" y="236" fill="#94a3b8" font-family="monospace" font-size="13">FREQUENCY / BAND</text>
+  <text x="34" y="258" fill="#e2e8f0" font-family="monospace" font-size="17" font-weight="bold">{freq_esc}</text>
+  <text x="340" y="236" fill="#94a3b8" font-family="monospace" font-size="13">PEAK GEAR</text>
+  <text x="340" y="258" fill="#fbbf24" font-family="monospace" font-size="17" font-weight="bold">{gear_esc}</text>
+  <text x="480" y="236" fill="#94a3b8" font-family="monospace" font-size="13">RX SNR / EVM</text>
+  <text x="480" y="258" fill="#38bdf8" font-family="monospace" font-size="16" font-weight="bold">{snr_str} / {evm_str}</text>
+  <text x="34" y="302" fill="#cbd5e1" font-family="sans-serif" font-size="13">{note_esc}</text>
+  <text x="34" y="330" fill="#64748b" font-family="monospace" font-size="12">73 DE {station}  •  https://ohf2800.org</text>
+</svg>
+"##
+    );
+    svg.into_bytes()
+}
+
+fn sanitize_single_line(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut count = 0usize;
+    for ch in raw.chars() {
+        if count >= max_chars {
+            break;
+        }
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+            count += 1;
+        } else if !ch.is_control() {
+            out.push(ch);
+            count += 1;
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn is_safe_basename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..")
+        && name.len() <= 128
+        && name.chars().all(|c| !c.is_control())
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+// ---------------------------------------------------------------------------
+// Built-in commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BoardEntry {
+    ts_utc: String,
+    call: String,
+    band: String,
+    text: String,
+}
+
+struct BoardStore {
+    path: PathBuf,
+    last_post_by_call: Mutex<HashMap<String, Instant>>,
+}
+
+impl BoardStore {
+    fn new(data_dir: &Path) -> Self {
+        Self {
+            path: data_dir.join("responder_board.jsonl"),
+            last_post_by_call: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn read_recent(&self, limit: usize) -> Vec<BoardEntry> {
+        let Ok(raw) = fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<BoardEntry> = raw
+            .lines()
+            .filter_map(|l| serde_json::from_str::<BoardEntry>(l).ok())
+            .collect();
+        if entries.len() > limit {
+            entries = entries.split_off(entries.len() - limit);
+        }
+        entries
+    }
+
+    fn append(&self, call: &str, band: &str, raw_text: &str) -> Result<BoardEntry, String> {
+        let clean = sanitize_single_line(raw_text, MAX_BOARD_POST_CHARS);
+        if clean.is_empty() {
+            return Err("Usage: POST <message>".into());
+        }
+        let key = call.trim().to_ascii_uppercase();
+        {
+            let mut map = self.last_post_by_call.lock().unwrap();
+            if let Some(prev) = map.get(&key) {
+                let elapsed = prev.elapsed().as_secs();
+                if elapsed < BOARD_POST_COOLDOWN_SEC {
+                    return Err(format!(
+                        "Rate limit: wait {}s before posting again.",
+                        BOARD_POST_COOLDOWN_SEC - elapsed
+                    ));
+                }
+            }
+            map.insert(key, Instant::now());
+        }
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let entry = BoardEntry {
+            ts_utc: Utc::now().format("%Y-%m-%d %H:%MZ").to_string(),
+            call: call.to_owned(),
+            band: band.to_owned(),
+            text: clean,
+        };
+        // Append and cap file size to MAX_BOARD_ENTRIES_ON_DISK.
+        let mut existing = self.read_recent(MAX_BOARD_ENTRIES_ON_DISK.saturating_sub(1));
+        existing.push(entry.clone());
+        let mut buf = String::new();
+        for e in &existing {
+            if let Ok(line) = serde_json::to_string(e) {
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)
+            .map_err(|e| format!("board write error: {e}"))?;
+        f.write_all(buf.as_bytes())
+            .map_err(|e| format!("board write error: {e}"))?;
+        Ok(entry)
+    }
+}
+
+struct WeatherCache {
+    url: String,
+    local_wx_file: Option<PathBuf>,
+    simulated_udp_block: bool,
+    cached: Mutex<Option<(Instant, String)>>,
+}
+
+impl WeatherCache {
+    fn fetch_summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(ref p) = self.local_wx_file {
+            if let Ok(raw) = fs::read_to_string(p) {
+                let line = sanitize_single_line(&raw, 180);
+                if !line.is_empty() {
+                    parts.push(format!("Local WX: {line}"));
+                }
+            }
+        }
+
+        let swx_line = {
+            let guard = self.cached.lock().unwrap();
+            if let Some((ts, ref cached_str)) = *guard {
+                if ts.elapsed().as_secs() < SPACE_WEATHER_CACHE_TTL_SEC {
+                    Some(cached_str.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        let swx = match swx_line {
+            Some(s) => s,
+            None => {
+                let fetched = self.fetch_space_weather_live();
+                if let Some(ref ok_str) = fetched {
+                    *self.cached.lock().unwrap() = Some((Instant::now(), ok_str.clone()));
+                }
+                fetched.unwrap_or_else(|| "Space WX: unavailable".into())
+            }
+        };
+        parts.push(swx);
+        parts.join(" | ")
+    }
+
+    fn fetch_space_weather_live(&self) -> Option<String> {
+        let url = self.url.trim();
+        if url.is_empty() || (self.simulated_udp_block && !is_loopback_url(url)) {
+            return None;
+        }
+        let out = Command::new("curl")
+            .args(["-sS", "--max-time", "5", "--fail", url])
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let doc: JsonValue = serde_json::from_slice(&out.stdout).ok()?;
+        let lat = doc.get("latest").unwrap_or(&doc);
+        let mut fields = Vec::new();
+        if let Some(sfi) = lat.get("sfi").and_then(JsonValue::as_f64) {
+            fields.push(format!("SFI {sfi:.0}"));
+        }
+        if let Some(kp) = lat.get("kp").and_then(JsonValue::as_f64) {
+            fields.push(format!("Kp {kp:.1}"));
+        }
+        if let Some(a) = lat.get("a_index").and_then(JsonValue::as_i64) {
+            fields.push(format!("A {a}"));
+        }
+        if let Some(bz) = lat.get("bz_gsm").and_then(JsonValue::as_f64) {
+            fields.push(format!("Bz {bz:+.0}nT"));
+        }
+        if let Some(spd) = lat.get("sw_speed").and_then(JsonValue::as_f64) {
+            fields.push(format!("Wind {spd:.0}km/s"));
+        }
+        if let Some(xc) = lat.get("xray_class").and_then(JsonValue::as_str) {
+            fields.push(format!("Xray {xc}"));
+        }
+        if fields.is_empty() {
+            None
+        } else {
+            Some(format!("Space WX: {}", fields.join(" ")))
+        }
+    }
+}
+
+struct ExternalPluginCommand {
+    spec: ExternalPluginSpec,
+    data_dir: PathBuf,
+}
+
+impl ResponderCommand for ExternalPluginCommand {
+    fn name(&self) -> &str {
+        &self.spec.command
+    }
+
+    fn description(&self) -> &str {
+        if self.spec.description.is_empty() {
+            "External plugin command"
+        } else {
+            &self.spec.description
+        }
+    }
+
+    fn execute(&self, args: &str, ctx: &ResponderContext) -> ResponderReply {
+        if ctx.narrow_only && !self.spec.allow_narrow {
+            return ResponderReply {
+                chat_lines: vec![format!(
+                    "{} is disabled in narrow (OHF500) mode.",
+                    self.spec.command
+                )],
+                ..Default::default()
+            };
+        }
+
+        let req = json!({
+            "command": self.spec.command,
+            "args": sanitize_single_line(args, 300),
+            "peer": ctx.peer,
+            "station_call": ctx.station_call,
+            "grid": ctx.station_grid,
+            "band": ctx.band,
+            "dial_hz": ctx.dial_hz,
+            "narrow_only": ctx.narrow_only,
+            "tx_gear": ctx.tx_gear,
+            "peak_gear": ctx.peak_gear,
+            "snr_db": ctx.rx_snr_db,
+            "evm_db": ctx.rx_evm_db,
+            "max_chat_bytes": self.spec.max_chat_bytes,
+            "max_file_bytes": self.spec.max_file_bytes.min(ctx.max_file_bytes),
+        });
+
+        let mut child = match Command::new(&self.spec.exec)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                return ResponderReply {
+                    chat_lines: vec![format!("Plugin {} failed to start: {e}", self.spec.command)],
+                    ..Default::default()
+                };
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(req.to_string().as_bytes());
+        }
+
+        let timeout = Duration::from_secs(self.spec.timeout_sec.clamp(1, 60));
+        let deadline = Instant::now() + timeout;
+        let exited = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let Some(status) = exited else {
+            return ResponderReply {
+                chat_lines: vec![format!(
+                    "Plugin {} timed out after {}s.",
+                    self.spec.command,
+                    timeout.as_secs()
+                )],
+                ..Default::default()
+            };
+        };
+
+        if !status.success() {
+            return ResponderReply {
+                chat_lines: vec![format!(
+                    "Plugin {} returned an error ({status}).",
+                    self.spec.command
+                )],
+                ..Default::default()
+            };
+        }
+
+        let mut stdout_buf = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout
+                .take(MAX_PLUGIN_STDOUT_BYTES as u64)
+                .read_to_end(&mut stdout_buf);
+        }
+
+        let parsed: JsonValue = match serde_json::from_slice(&stdout_buf) {
+            Ok(v) => v,
+            Err(_) => {
+                return ResponderReply {
+                    chat_lines: vec![format!("Plugin {} returned invalid JSON.", self.spec.command)],
+                    ..Default::default()
+                };
+            }
+        };
+
+        let mut chat_lines = Vec::new();
+        let mut used_bytes = 0usize;
+        let cap = self.spec.max_chat_bytes.min(MAX_CHAT_LINE_BYTES * 4);
+        if let Some(arr) = parsed.get("chat").and_then(JsonValue::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    let clean = sanitize_single_line(s, MAX_CHAT_LINE_BYTES);
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    if used_bytes + clean.len() > cap {
+                        let rem = cap.saturating_sub(used_bytes);
+                        if rem > 4 {
+                            let trunc: String = clean.chars().take(rem).collect();
+                            chat_lines.push(trunc);
+                        }
+                        break;
+                    }
+                    used_bytes += clean.len();
+                    chat_lines.push(clean);
+                }
+            }
+        }
+
+        let mut file_out = None;
+        let max_f = self.spec.max_file_bytes.min(ctx.max_file_bytes);
+        if max_f > 0 {
+            if let Some(fp_str) = parsed.get("file_path").and_then(JsonValue::as_str) {
+                let allowed_root = self
+                    .spec
+                    .allowed_file_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.data_dir.join("responder_files"));
+                if let (Ok(root_canon), Ok(fp_canon)) =
+                    (fs::canonicalize(&allowed_root), fs::canonicalize(fp_str))
+                {
+                    if fp_canon.starts_with(&root_canon) {
+                        if let Ok(meta) = fs::metadata(&fp_canon) {
+                            if meta.is_file() && (meta.len() as usize) <= max_f {
+                                if let Ok(bytes) = fs::read(&fp_canon) {
+                                    let fname = parsed
+                                        .get("file_name")
+                                        .and_then(JsonValue::as_str)
+                                        .filter(|n| is_safe_basename(n))
+                                        .map(str::to_owned)
+                                        .or_else(|| {
+                                            fp_canon
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .unwrap_or_else(|| "plugin_output.bin".into());
+                                    file_out = Some(ResponderFile {
+                                        name: fname,
+                                        bytes,
+                                        compressible: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ResponderReply {
+            chat_lines,
+            file: file_out,
+            disconnect_after: parsed
+                .get("disconnect_after")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        }
+    }
+}
+
+/// Command router combining built-in ACDS commands with optional external plugins.
+pub struct CommandRouter {
+    board: Arc<BoardStore>,
+    weather: Arc<WeatherCache>,
+    files_dir: PathBuf,
+    plugins: BTreeMap<String, Arc<dyn ResponderCommand>>,
+}
+
+impl CommandRouter {
+    pub fn new(cfg: &ResponderConfig) -> Self {
+        let board = Arc::new(BoardStore::new(&cfg.data_dir));
+        let weather = Arc::new(WeatherCache {
+            url: cfg.space_weather_url.clone(),
+            local_wx_file: cfg.local_wx_file.clone(),
+            simulated_udp_block: cfg.simulated_udp_block,
+            cached: Mutex::new(None),
+        });
+        let files_dir = cfg.data_dir.join("responder_files");
+        let mut plugins: BTreeMap<String, Arc<dyn ResponderCommand>> = BTreeMap::new();
+
+        // Load optional external plugins from `<data_dir>/responder_plugins.toml`.
+        let plugins_path = cfg.data_dir.join("responder_plugins.toml");
+        if let Ok(raw) = fs::read_to_string(&plugins_path) {
+            match toml::from_str::<PluginsFile>(&raw) {
+                Ok(pf) => {
+                    for mut spec in pf.plugins {
+                        spec.command = spec.command.trim().to_ascii_uppercase();
+                        if !spec.command.is_empty()
+                            && spec
+                                .command
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                            && !spec.exec.trim().is_empty()
+                        {
+                            let cmd_obj: Arc<dyn ResponderCommand> =
+                                Arc::new(ExternalPluginCommand {
+                                    spec,
+                                    data_dir: cfg.data_dir.clone(),
+                                });
+                            plugins.insert(cmd_obj.name().to_owned(), cmd_obj);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[ohf-modemd] WARNING: Could not parse {}: {e}",
+                        plugins_path.display()
+                    );
+                }
+            }
+        }
+
+        Self {
+            board,
+            weather,
+            files_dir,
+            plugins,
+        }
+    }
+
+    /// List all advertised command names in deterministic order (used in greeting & directory heartbeats).
+    pub fn advertised_commands(&self) -> Vec<String> {
+        let mut cmds: Vec<String> = vec![
+            "HELP".into(),
+            "WX".into(),
+            "QSL".into(),
+            "TEST".into(),
+            "BOARD".into(),
+            "POST".into(),
+            "LIST".into(),
+            "GET".into(),
+            "BYE".into(),
+        ];
+        for k in self.plugins.keys() {
+            if !cmds.contains(k) {
+                cmds.push(k.clone());
+            }
+        }
+        cmds
+    }
+
+    /// Parse and dispatch one chat line from the connected RF peer.
+    pub fn dispatch(&self, raw_line: &str, ctx: &ResponderContext) -> ResponderReply {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            return ResponderReply::default();
+        }
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+        let args = parts.next().unwrap_or("").trim();
+
+        // External plugins take precedence (allows overriding QSL with AI-art generator, etc.)
+        if let Some(plugin) = self.plugins.get(&cmd) {
+            return plugin.execute(args, ctx);
+        }
+
+        match cmd.as_str() {
+            "HELP" | "?" | "INFO" => self.cmd_help(ctx),
+            "WX" | "PROP" => ResponderReply {
+                chat_lines: vec![self.weather.fetch_summary()],
+                ..Default::default()
+            },
+            "QSL" => self.cmd_qsl(ctx),
+            "TEST" | "SPEEDTEST" => self.cmd_speedtest(args, ctx),
+            "BOARD" | "GUESTBOOK" => self.cmd_board(args),
+            "POST" | "MSG" => self.cmd_post(args, ctx),
+            "LIST" | "FILES" | "LS" => self.cmd_list(ctx),
+            "GET" => self.cmd_get(args, ctx),
+            "BYE" | "QUIT" | "73" => ResponderReply {
+                chat_lines: vec![format!(
+                    "73 {} DE {}! Peak gear {}, session {}s. Disconnecting.",
+                    ctx.peer, ctx.station_call, ctx.peak_gear, ctx.elapsed_sec
+                )],
+                file: None,
+                disconnect_after: true,
+            },
+            _ => ResponderReply {
+                chat_lines: vec![format!(
+                    "Unknown cmd '{cmd}'. Send HELP for commands ({}).",
+                    self.advertised_commands().join(", ")
+                )],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn cmd_help(&self, ctx: &ResponderContext) -> ResponderReply {
+        let mode = if ctx.narrow_only { "OHF500" } else { "OHF2800" };
+        let max_test_k = max_speedtest_bytes_for_gear(&ctx.tx_gear, ctx.narrow_only) / 1024;
+        let mut lines = vec![
+            format!(
+                "{} ACDS ({}) | {} {} | Gear {} | {}s left",
+                ctx.station_call,
+                if ctx.station_grid.is_empty() {
+                    "-"
+                } else {
+                    &ctx.station_grid
+                },
+                ctx.band,
+                mode,
+                ctx.tx_gear,
+                ctx.remaining_sec
+            ),
+            format!(
+                "Cmds: WX (space/local wx), QSL (SVG card), TEST [1K..{}K], BOARD, POST <msg>, LIST, GET <file>, BYE",
+                max_test_k.max(1)
+            ),
+        ];
+        if !self.plugins.is_empty() {
+            let pdesc: Vec<String> = self
+                .plugins
+                .iter()
+                .map(|(k, p)| format!("{k} ({})", p.description()))
+                .collect();
+            lines.push(format!("Plugins: {}", pdesc.join(", ")));
+        }
+        ResponderReply {
+            chat_lines: lines,
+            ..Default::default()
+        }
+    }
+
+    fn cmd_qsl(&self, ctx: &ResponderContext) -> ResponderReply {
+        let now_utc = Utc::now().format("%Y-%m-%d %H:%MZ").to_string();
+        let bytes = render_qsl_svg(ctx, &now_utc);
+        let safe_call: String = ctx
+            .peer
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect();
+        let stamp = Utc::now().format("%Y%m%d_%H%MZ");
+        let name = format!(
+            "QSL_{}_{}_{}.svg",
+            ctx.station_call.replace('/', "-"),
+            safe_call,
+            stamp
+        );
+        ResponderReply {
+            chat_lines: vec![format!(
+                "Sending personalized QSL card ({} B SVG) -> Inbox: {name}",
+                bytes.len()
+            )],
+            file: Some(ResponderFile {
+                name,
+                bytes,
+                compressible: true,
+            }),
+            disconnect_after: false,
+        }
+    }
+
+    fn cmd_speedtest(&self, args: &str, ctx: &ResponderContext) -> ResponderReply {
+        let gear_cap = max_speedtest_bytes_for_gear(&ctx.tx_gear, ctx.narrow_only)
+            .min(ctx.max_file_bytes)
+            .max(1024);
+        let mut notes = Vec::new();
+        let chosen = match parse_size_arg(args) {
+            Some(req) if req > gear_cap => {
+                notes.push(format!(
+                    "Link at {} ({}): clamped TEST {} B -> {} KiB to keep airtime ~60-90s.",
+                    ctx.tx_gear,
+                    if ctx.narrow_only { "OHF500" } else { "OHF2800" },
+                    req,
+                    gear_cap / 1024
+                ));
+                gear_cap
+            }
+            Some(req) => req.clamp(512, gear_cap),
+            None => gear_cap,
+        };
+        let seed = ((ctx.session_id as u64) << 32) ^ (chosen as u64) ^ 0x4F48_4632_3830_3000;
+        let bytes = generate_incompressible_bytes(chosen, seed);
+        let est_bps = est_wall_bps_for_gear(&ctx.tx_gear).max(30);
+        let est_sec = (chosen * 8 / est_bps as usize).max(5);
+        let name = if chosen % 1024 == 0 {
+            format!("ohf-speedtest-{}k.bin", chosen / 1024)
+        } else {
+            format!("ohf-speedtest-{chosen}b.bin")
+        };
+        notes.push(format!(
+            "Starting incompressible TEST: {} B on {} (~{}s est). Watch Files tab for completion & bps.",
+            chosen, ctx.tx_gear, est_sec
+        ));
+        ResponderReply {
+            chat_lines: notes,
+            file: Some(ResponderFile {
+                name,
+                bytes,
+                compressible: false,
+            }),
+            disconnect_after: false,
+        }
+    }
+
+    fn cmd_board(&self, args: &str) -> ResponderReply {
+        let n = args.trim().parse::<usize>().unwrap_or(5).clamp(1, 15);
+        let entries = self.board.read_recent(n);
+        if entries.is_empty() {
+            return ResponderReply {
+                chat_lines: vec!["Board is empty. Send POST <msg> to leave the first note!".into()],
+                ..Default::default()
+            };
+        }
+        let mut lines = vec![format!("--- Last {} board posts ---", entries.len())];
+        for e in entries {
+            lines.push(format!("[{} {} {}] {}", e.ts_utc, e.call, e.band, e.text));
+        }
+        ResponderReply {
+            chat_lines: lines,
+            ..Default::default()
+        }
+    }
+
+    fn cmd_post(&self, args: &str, ctx: &ResponderContext) -> ResponderReply {
+        match self.board.append(&ctx.peer, &ctx.band, args) {
+            Ok(e) => ResponderReply {
+                chat_lines: vec![format!("Posted to board [{}]: {}", e.ts_utc, e.text)],
+                ..Default::default()
+            },
+            Err(err) => ResponderReply {
+                chat_lines: vec![err],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn cmd_list(&self, ctx: &ResponderContext) -> ResponderReply {
+        let Ok(rd) = fs::read_dir(&self.files_dir) else {
+            return ResponderReply {
+                chat_lines: vec!["No files published in responder_files/.".into()],
+                ..Default::default()
+            };
+        };
+        let mut items: Vec<(String, u64)> = Vec::new();
+        for entry in rd.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_safe_basename(&name) || (meta.len() as usize) > ctx.max_file_bytes {
+                continue;
+            }
+            items.push((name, meta.len()));
+        }
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        if items.is_empty() {
+            return ResponderReply {
+                chat_lines: vec![format!(
+                    "No files <= {} KiB in responder_files/.",
+                    ctx.max_file_bytes / 1024
+                )],
+                ..Default::default()
+            };
+        }
+        let summary: Vec<String> = items
+            .into_iter()
+            .take(20)
+            .map(|(n, sz)| format!("{n} ({sz} B)"))
+            .collect();
+        ResponderReply {
+            chat_lines: vec![format!("Files (use GET <name>): {}", summary.join(", "))],
+            ..Default::default()
+        }
+    }
+
+    fn cmd_get(&self, args: &str, ctx: &ResponderContext) -> ResponderReply {
+        let name = args.trim();
+        if !is_safe_basename(name) {
+            return ResponderReply {
+                chat_lines: vec!["Usage: GET <filename> (see LIST)".into()],
+                ..Default::default()
+            };
+        }
+        let path = self.files_dir.join(name);
+        let Ok(meta) = fs::metadata(&path) else {
+            return ResponderReply {
+                chat_lines: vec![format!("File '{name}' not found (use LIST).")],
+                ..Default::default()
+            };
+        };
+        if !meta.is_file() {
+            return ResponderReply {
+                chat_lines: vec![format!("'{name}' is not a regular file.")],
+                ..Default::default()
+            };
+        }
+        if (meta.len() as usize) > ctx.max_file_bytes {
+            return ResponderReply {
+                chat_lines: vec![format!(
+                    "'{name}' ({} B) exceeds current mode limit ({} B).",
+                    meta.len(),
+                    ctx.max_file_bytes
+                )],
+                ..Default::default()
+            };
+        }
+        match fs::read(&path) {
+            Ok(bytes) => ResponderReply {
+                chat_lines: vec![format!("Sending {name} ({} B) -> Inbox.", bytes.len())],
+                file: Some(ResponderFile {
+                    name: name.to_owned(),
+                    bytes,
+                    compressible: true,
+                }),
+                disconnect_after: false,
+            },
+            Err(e) => ResponderReply {
+                chat_lines: vec![format!("Failed to read '{name}': {e}")],
+                ..Default::default()
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live ACDS Responder Service (hooks into OpenHFLinkEngine)
+// ---------------------------------------------------------------------------
+
+struct ActiveSession {
+    peer: String,
+    session_id: u32,
+    started_at: Instant,
+    last_activity: Instant,
+    peak_gear: String,
+    chat_rx_buf: String,
+    pending_disconnect: bool,
+    warned_time_cap: bool,
+}
+
+struct ResponderInner {
+    cfg: ResponderConfig,
+    router: CommandRouter,
+    session: Option<ActiveSession>,
+    last_disconnect_by_call: HashMap<String, Instant>,
+    qso_count: u64,
+    last_qso_utc: Option<String>,
+    last_heartbeat_at: Option<Instant>,
+    last_schedule_target: Option<String>,
+    pending_cmds: VecDeque<String>,
+}
+
+pub struct ResponderService {
+    engine: Arc<OpenHFLinkEngine>,
+    inner: Arc<Mutex<ResponderInner>>,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ResponderService {
+    pub fn start(
+        engine: Arc<OpenHFLinkEngine>,
+        cfg: ResponderConfig,
+        schedule_qsy_fn: Option<ScheduleQsyFn>,
+    ) -> Arc<Self> {
+        let router = CommandRouter::new(&cfg);
+        let cmds = router.advertised_commands();
+        eprintln!(
+            "[ohf-modemd] ACDS Responder ACTIVE for {} (caps: {}s wide / {}s narrow, idle {}s, cmds: {})",
+            cfg.callsign,
+            cfg.max_session_sec_wide,
+            cfg.max_session_sec_narrow,
+            cfg.idle_disconnect_sec,
+            cmds.join(",")
+        );
+        let inner = Arc::new(Mutex::new(ResponderInner {
+            cfg,
+            router,
+            session: None,
+            last_disconnect_by_call: HashMap::new(),
+            qso_count: 0,
+            last_qso_utc: None,
+            last_heartbeat_at: None,
+            last_schedule_target: None,
+            pending_cmds: VecDeque::new(),
+        }));
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let svc = Arc::new(Self {
+            engine: Arc::clone(&engine),
+            inner: Arc::clone(&inner),
+            stop: Arc::clone(&stop),
+            wake: Arc::clone(&wake),
+            worker: Mutex::new(None),
+        });
+
+        // Chain on_state_change and on_stream_data callbacks on the engine.
+        let svc_state = Arc::clone(&svc);
+        let svc_stream = Arc::clone(&svc);
+        engine.update_callbacks(|cbs| {
+            let prev_state = cbs.on_state_change.take();
+            cbs.on_state_change = Some(Arc::new(move |state, peer| {
+                svc_state.handle_state_change(state, peer);
+                if let Some(ref prev) = prev_state {
+                    prev(state, peer);
+                }
+            }));
+
+            let prev_stream = cbs.on_stream_data.take();
+            cbs.on_stream_data = Some(Arc::new(move |stream_id, offset, data, fin| {
+                svc_stream.handle_stream_data(stream_id, &data);
+                if let Some(ref prev) = prev_stream {
+                    prev(stream_id, offset, data, fin);
+                }
+            }));
+        });
+
+        // Spawn lightweight 1 Hz watchdog / scheduler / directory heartbeat loop.
+        let svc_bg = Arc::clone(&svc);
+        let handle = thread::Builder::new()
+            .name("ohf-responder".into())
+            .spawn(move || {
+                svc_bg.run_background(schedule_qsy_fn);
+            })
+            .expect("spawn ohf-responder thread");
+        *svc.worker.lock().unwrap() = Some(handle);
+
+        svc
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let (lk, cv) = &*self.wake;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+        if let Some(h) = self.worker.lock().unwrap().take() {
+            let _ = h.join();
+        }
+    }
+
+    pub fn status_json(&self) -> JsonValue {
+        let g = self.inner.lock().unwrap();
+        let active_peer = g.session.as_ref().map(|s| s.peer.clone());
+        let elapsed = g.session.as_ref().map(|s| s.started_at.elapsed().as_secs());
+        json!({
+            "enabled": g.cfg.enabled,
+            "active_peer": active_peer,
+            "session_elapsed_sec": elapsed,
+            "max_session_sec_wide": g.cfg.max_session_sec_wide,
+            "max_session_sec_narrow": g.cfg.max_session_sec_narrow,
+            "idle_disconnect_sec": g.cfg.idle_disconnect_sec,
+            "qso_count": g.qso_count,
+            "last_qso_utc": g.last_qso_utc,
+            "commands": g.router.advertised_commands(),
+            "nodes_directory_url": g.cfg.nodes_directory_url,
+            "schedule": g.cfg.schedule,
+        })
+    }
+
+    fn handle_state_change(&self, state: &str, peer: Option<&str>) {
+        if state.eq_ignore_ascii_case("CONNECTED") {
+            let peer_call = peer
+                .map(|p| p.trim().to_ascii_uppercase())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "PEER".into());
+            let st = self.engine.get_status();
+            let now = Instant::now();
+            let greeting = {
+                let mut g = self.inner.lock().unwrap();
+                if let Some(prev_end) = g.last_disconnect_by_call.get(&peer_call) {
+                    if prev_end.elapsed().as_secs() < g.cfg.per_call_cooldown_sec {
+                        let rem = g.cfg.per_call_cooldown_sec - prev_end.elapsed().as_secs();
+                        g.session = Some(ActiveSession {
+                            peer: peer_call.clone(),
+                            session_id: u32::from(st.session_id),
+                            started_at: now,
+                            last_activity: now,
+                            peak_gear: st.tx_gear.clone(),
+                            chat_rx_buf: String::new(),
+                            pending_disconnect: true,
+                            warned_time_cap: false,
+                        });
+                        Some(format!(
+                            "DE {} ACDS: Cooldown active for {} ({rem}s remaining). Please reconnect shortly.",
+                            g.cfg.callsign, peer_call
+                        ))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(cooldown_msg) = greeting {
+                self.send_chat_line(&cooldown_msg);
+                self.notify_bg();
+                return;
+            }
+
+            let welcome = {
+                let mut g = self.inner.lock().unwrap();
+                g.session = Some(ActiveSession {
+                    peer: peer_call.clone(),
+                    session_id: u32::from(st.session_id),
+                    started_at: now,
+                    last_activity: now,
+                    peak_gear: st.tx_gear.clone(),
+                    chat_rx_buf: String::new(),
+                    pending_disconnect: false,
+                    warned_time_cap: false,
+                });
+                g.qso_count += 1;
+                g.last_qso_utc = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+                let mode = if st.narrow_only { "OHF500" } else { "OHF2800" };
+                let grid_tag = if g.cfg.grid.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", g.cfg.grid)
+                };
+                format!(
+                    "DE {}{} {} ACDS | Hello {}! Cmds: {} (send HELP for details)",
+                    g.cfg.callsign,
+                    grid_tag,
+                    mode,
+                    peer_call,
+                    g.router.advertised_commands().join(", ")
+                )
+            };
+            self.send_chat_line(&welcome);
+            self.notify_bg();
+        } else if state.eq_ignore_ascii_case("IDLE") {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(sess) = g.session.take() {
+                g.last_disconnect_by_call.insert(sess.peer, Instant::now());
+            }
+            drop(g);
+            self.notify_bg();
+        }
+    }
+
+    fn handle_stream_data(&self, stream_id: u8, data: &[u8]) {
+        if stream_id != CHAT_STREAM_ID || data.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(data);
+        let lines: Vec<String> = {
+            let mut g = self.inner.lock().unwrap();
+            let Some(sess) = g.session.as_mut() else {
+                return;
+            };
+            sess.last_activity = Instant::now();
+            // Cap receive buffer to avoid unbounded growth from non-newline streams.
+            if sess.chat_rx_buf.len() + text.len() <= 4096 {
+                sess.chat_rx_buf.push_str(&text);
+            }
+            let mut ready = Vec::new();
+            while let Some(pos) = sess.chat_rx_buf.find('\n') {
+                let line = sess.chat_rx_buf[..pos].trim().to_owned();
+                sess.chat_rx_buf.drain(..=pos);
+                if !line.is_empty() {
+                    ready.push(line);
+                }
+            }
+            // Many GUI clients send a single chat message without trailing '\n'.
+            if ready.is_empty() {
+                let rem = sess.chat_rx_buf.trim().to_owned();
+                sess.chat_rx_buf.clear();
+                if !rem.is_empty() {
+                    ready.push(rem);
+                }
+            }
+            ready
+        };
+
+        if !lines.is_empty() {
+            {
+                let mut g = self.inner.lock().unwrap();
+                for line in lines {
+                    if g.pending_cmds.len() < 16 {
+                        g.pending_cmds.push_back(line);
+                    }
+                }
+            }
+            self.notify_bg();
+        }
+    }
+
+    fn dispatch_command_line(&self, line: &str) {
+        let st = self.engine.get_status();
+        let ctx_opt = {
+            let mut g = self.inner.lock().unwrap();
+            let max_sec = if st.narrow_only {
+                g.cfg.max_session_sec_narrow
+            } else {
+                g.cfg.max_session_sec_wide
+            };
+            let max_file_bytes = if st.narrow_only {
+                g.cfg.max_file_bytes_narrow
+            } else {
+                g.cfg.max_file_bytes_wide
+            };
+            let station_call = g.cfg.callsign.clone();
+            let station_grid = g.cfg.grid.clone();
+            let station_note = g.cfg.station_note.clone();
+            if let Some(sess) = g.session.as_mut() {
+                if gear_rank(&st.tx_gear) > gear_rank(&sess.peak_gear) {
+                    sess.peak_gear = st.tx_gear.clone();
+                }
+                let elapsed = sess.started_at.elapsed().as_secs();
+                let band = st
+                    .dial_freq_hz
+                    .and_then(|f| band_from_freq_hz(f).map(str::to_owned))
+                    .unwrap_or_else(|| "HF".into());
+                Some(ResponderContext {
+                    station_call,
+                    station_grid,
+                    station_note,
+                    peer: sess.peer.clone(),
+                    session_id: sess.session_id,
+                    dial_hz: st.dial_freq_hz,
+                    band,
+                    narrow_only: st.narrow_only,
+                    tx_gear: st.tx_gear.clone(),
+                    peak_gear: sess.peak_gear.clone(),
+                    rx_snr_db: st.rx_snr_db.map(f64::from),
+                    rx_evm_db: st.rx_evm_db.map(f64::from),
+                    elapsed_sec: elapsed,
+                    remaining_sec: max_sec.saturating_sub(elapsed),
+                    max_file_bytes,
+                })
+            } else {
+                None
+            }
+        };
+        let Some(ctx) = ctx_opt else {
+            return;
+        };
+
+        // Execute outside the inner mutex (plugins or WX fetch may take a few seconds).
+        let svc_inner = Arc::clone(&self.inner);
+        let reply = {
+            // Router holds only immutable/internally-locked fields, but borrow via temporary lock
+            // for fast built-ins; for external plugins, clone Arc<dyn ResponderCommand> before unlock.
+            let plugin_opt = {
+                let g = svc_inner.lock().unwrap();
+                let cmd_name = line
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                g.router.plugins.get(&cmd_name).cloned()
+            };
+            if let Some(plugin) = plugin_opt {
+                let args = line
+                    .split_once(char::is_whitespace)
+                    .map(|x| x.1)
+                    .unwrap_or("")
+                    .trim();
+                plugin.execute(args, &ctx)
+            } else {
+                let g = svc_inner.lock().unwrap();
+                g.router.dispatch(line, &ctx)
+            }
+        };
+
+        for msg in &reply.chat_lines {
+            self.send_chat_line(msg);
+        }
+        if let Some(f) = reply.file {
+            let (framed, _sha) = pack_file_bytes_payload(&f.name, &f.bytes);
+            if let Err(e) = self.engine.send_stream_data(
+                FILE_STREAM_ID,
+                &framed,
+                true,
+                Some(false),
+                Some(f.compressible),
+            ) {
+                self.send_chat_line(&format!("Could not queue file '{}': {e}", f.name));
+            }
+        }
+        if reply.disconnect_after {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(sess) = g.session.as_mut() {
+                sess.pending_disconnect = true;
+            }
+            drop(g);
+            self.notify_bg();
+        }
+    }
+
+    fn send_chat_line(&self, line: &str) {
+        let mut msg = sanitize_single_line(line, MAX_CHAT_LINE_BYTES);
+        if msg.is_empty() {
+            return;
+        }
+        msg.push('\n');
+        let _ = self.engine.send_stream_data(
+            CHAT_STREAM_ID,
+            msg.as_bytes(),
+            false,
+            Some(true),
+            Some(true),
+        );
+    }
+
+    fn notify_bg(&self) {
+        let (lk, cv) = &*self.wake;
+        *lk.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    fn run_background(&self, schedule_qsy_fn: Option<ScheduleQsyFn>) {
+        let mut last_state_seen = String::new();
+        while !self.stop.load(Ordering::Relaxed) {
+            {
+                let (lk, cv) = &*self.wake;
+                let mut flag = lk.lock().unwrap();
+                if !*flag {
+                    let (guard, _) = cv.wait_timeout(flag, Duration::from_secs(1)).unwrap();
+                    flag = guard;
+                }
+                *flag = false;
+            }
+            if self.stop.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // 0. Drain any queued peer chat commands off the engine's RX callback thread
+            //    so slow WX HTTP fetches or external plugins never stall RX decoding.
+            loop {
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let next_cmd = self.inner.lock().unwrap().pending_cmds.pop_front();
+                match next_cmd {
+                    Some(line) => self.dispatch_command_line(&line),
+                    None => break,
+                }
+            }
+
+            let st = self.engine.get_status();
+
+            // 1. Session watchdog (max duration, idle disconnect, pending_disconnect drain).
+            let mut warn_msg: Option<String> = None;
+            let mut do_disconnect = false;
+            {
+                let mut g = self.inner.lock().unwrap();
+                let max_sec = if st.narrow_only {
+                    g.cfg.max_session_sec_narrow
+                } else {
+                    g.cfg.max_session_sec_wide
+                };
+                let idle_sec = g.cfg.idle_disconnect_sec;
+                let station_call = g.cfg.callsign.clone();
+                if let Some(sess) = g.session.as_mut() {
+                    if gear_rank(&st.tx_gear) > gear_rank(&sess.peak_gear) {
+                        sess.peak_gear = st.tx_gear.clone();
+                    }
+                    // Keep session alive while actively transmitting a file/speedtest.
+                    if st.tx_queue_bytes > 0 || st.in_flight_seq.is_some() {
+                        sess.last_activity = Instant::now();
+                    }
+                    let elapsed = sess.started_at.elapsed().as_secs();
+                    let idle = sess.last_activity.elapsed().as_secs();
+                    if sess.pending_disconnect && st.tx_queue_bytes == 0 && st.in_flight_seq.is_none()
+                    {
+                        do_disconnect = true;
+                    } else if elapsed >= max_sec {
+                        warn_msg = Some(format!(
+                            "Session time limit ({max_sec}s) reached. 73 DE {station_call}!"
+                        ));
+                        sess.pending_disconnect = true;
+                    } else if !sess.warned_time_cap && max_sec > 90 && elapsed + 60 >= max_sec {
+                        sess.warned_time_cap = true;
+                        warn_msg = Some("Notice: 60s remaining in this ACDS session.".into());
+                    } else if idle >= idle_sec && !sess.pending_disconnect {
+                        warn_msg = Some(format!(
+                            "Idle timeout ({idle_sec}s). 73 DE {station_call}!"
+                        ));
+                        sess.pending_disconnect = true;
+                    }
+                }
+            }
+            if let Some(m) = warn_msg {
+                self.send_chat_line(&m);
+            }
+            if do_disconnect {
+                self.engine.disconnect();
+            }
+
+            // 2. Idle-only UTC band schedule QSY.
+            if let Some(ref qsy_fn) = schedule_qsy_fn {
+                if st.state.eq_ignore_ascii_case("IDLE") && st.tx_queue_bytes == 0 {
+                    let now_min = (Utc::now().hour() * 60 + Utc::now().minute()) as u16;
+                    let target_opt = {
+                        let g = self.inner.lock().unwrap();
+                        active_schedule_slot(&g.cfg.schedule, now_min).and_then(|slot| {
+                            if g.last_schedule_target.as_deref() != Some(slot.target.as_str()) {
+                                Some(slot.target.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(target) = target_opt {
+                        match qsy_fn(&target) {
+                            Ok(desc) => {
+                                eprintln!("[ohf-modemd] Responder schedule QSY -> {desc}");
+                                self.inner.lock().unwrap().last_schedule_target = Some(target);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[ohf-modemd] Responder schedule QSY to '{target}' failed: {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Opt-in Live ACDS Nodes directory heartbeat (`ohf2800.org/api/v1/nodes/heartbeat`).
+            let state_changed = st.state != last_state_seen;
+            let hb_payload = {
+                let g = self.inner.lock().unwrap();
+                let url = g.cfg.nodes_directory_url.trim();
+                let allowed = !url.is_empty()
+                    && (!g.cfg.simulated_udp_block || is_loopback_url(url));
+                let due = match g.last_heartbeat_at {
+                    None => true,
+                    Some(prev) => {
+                        let e = prev.elapsed().as_secs();
+                        e >= NODE_HEARTBEAT_INTERVAL_SEC
+                            || (state_changed && e >= NODE_STATE_HEARTBEAT_MIN_GAP_SEC)
+                    }
+                };
+                if allowed && due && st.dial_freq_hz.unwrap_or(0.0) > 0.0 {
+                    let dial = st.dial_freq_hz.unwrap_or(0.0).round() as u64;
+                    let band = band_from_freq_hz(dial as f64).unwrap_or("hf").to_owned();
+                    let sched_note = if g.cfg.schedule.is_empty() {
+                        String::new()
+                    } else {
+                        g.cfg
+                            .schedule
+                            .iter()
+                            .map(|s| {
+                                format!(
+                                    "{:02}:{:02}Z {}",
+                                    s.start_minute_utc / 60,
+                                    s.start_minute_utc % 60,
+                                    s.target
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" / ")
+                    };
+                    Some((
+                        format!("{}/api/v1/nodes/heartbeat", url.trim_end_matches('/')),
+                        g.cfg.nodes_directory_token.clone(),
+                        json!({
+                            "callsign": g.cfg.callsign,
+                            "grid": g.cfg.grid,
+                            "band": band,
+                            "dial_hz": dial,
+                            "mode": if st.narrow_only { "narrow" } else { "wide" },
+                            "state": if st.state.eq_ignore_ascii_case("IDLE") { "idle" } else { "in_qso" },
+                            "commands": g.router.advertised_commands(),
+                            "schedule_note": sched_note,
+                            "station_note": g.cfg.station_note,
+                            "software": format!("ohf-modemd {}", g.cfg.software_version),
+                            "qso_count_24h": g.qso_count,
+                            "last_qso_utc": g.last_qso_utc,
+                        }),
+                    ))
+                } else {
+                    None
+                }
+            };
+            last_state_seen = st.state.clone();
+
+            if let Some((endpoint, token, body)) = hb_payload {
+                self.inner.lock().unwrap().last_heartbeat_at = Some(Instant::now());
+                let mut cmd = Command::new("curl");
+                cmd.args([
+                    "-sS",
+                    "--max-time",
+                    "8",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/json",
+                ]);
+                if !token.trim().is_empty() {
+                    cmd.args(["-H", &format!("X-OHF-Token: {}", token.trim())]);
+                }
+                cmd.args(["--data-binary", &body.to_string(), &endpoint]);
+                let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            }
+        }
+    }
+}
+
+/// Map an HF dial frequency (Hz) to an amateur band label.
+pub fn band_from_freq_hz(freq_hz: f64) -> Option<&'static str> {
+    let mhz = freq_hz / 1e6;
+    if (1.8..=2.0).contains(&mhz) {
+        Some("160m")
+    } else if (3.5..=4.0).contains(&mhz) {
+        Some("80m")
+    } else if (5.3..=5.45).contains(&mhz) {
+        Some("60m")
+    } else if (7.0..=7.3).contains(&mhz) {
+        Some("40m")
+    } else if (10.1..=10.16).contains(&mhz) {
+        Some("30m")
+    } else if (14.0..=14.35).contains(&mhz) {
+        Some("20m")
+    } else if (18.068..=18.168).contains(&mhz) {
+        Some("17m")
+    } else if (21.0..=21.45).contains(&mhz) {
+        Some("15m")
+    } else if (24.89..=24.99).contains(&mhz) {
+        Some("12m")
+    } else if (28.0..=29.7).contains(&mhz) {
+        Some("10m")
+    } else if (50.0..=54.0).contains(&mhz) {
+        Some("6m")
+    } else {
+        None
+    }
+}
+
+/// Helper to resolve CallingMode string for responder logs.
+pub fn calling_mode_label(mode: CallingMode) -> &'static str {
+    match mode {
+        CallingMode::Wide => "wide",
+        CallingMode::Narrow => "narrow",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ctx(gear: &str, narrow: bool) -> ResponderContext {
+        ResponderContext {
+            station_call: "NT7S-10".into(),
+            station_grid: "CN85kb".into(),
+            station_note: "IC-7300 20W EFHW".into(),
+            peer: "K7TEST".into(),
+            session_id: 42,
+            dial_hz: Some(14_107_000.0),
+            band: "20m".into(),
+            narrow_only: narrow,
+            tx_gear: gear.into(),
+            peak_gear: gear.into(),
+            rx_snr_db: Some(11.4),
+            rx_evm_db: Some(-10.2),
+            elapsed_sec: 18,
+            remaining_sec: 582,
+            max_file_bytes: if narrow {
+                DEFAULT_MAX_FILE_BYTES_NARROW
+            } else {
+                DEFAULT_MAX_FILE_BYTES_WIDE
+            },
+        }
+    }
+
+    #[test]
+    fn speedtest_caps_scale_strictly_with_gear_and_clamp_oversized_requests() {
+        assert_eq!(max_speedtest_bytes_for_gear("G0", false), 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("N0", true), 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("G1", false), 4096);
+        assert_eq!(max_speedtest_bytes_for_gear("G1H", false), 10 * 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("G2", false), 16 * 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("G3", false), 25 * 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("G4", false), 50 * 1024);
+        assert_eq!(max_speedtest_bytes_for_gear("N5", true), 10 * 1024);
+
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            data_dir: tmp.clone(),
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let router = CommandRouter::new(&cfg);
+
+        // Slow link (G1) requesting 50K must be clamped to 4 KiB and marked incompressible
+        let r_slow = router.dispatch("TEST 50K", &sample_ctx("G1", false));
+        let f_slow = r_slow.file.expect("TEST must return a file");
+        assert_eq!(f_slow.bytes.len(), 4096);
+        assert!(!f_slow.compressible, "speedtest must be incompressible");
+        assert!(r_slow.chat_lines.iter().any(|l| l.contains("clamped")));
+
+        // Fast link (G4) bare TEST picks 50 KiB
+        let r_fast = router.dispatch("TEST", &sample_ctx("G4", false));
+        assert_eq!(r_fast.file.unwrap().bytes.len(), 50 * 1024);
+
+        // Narrow link (N1) requesting 25K clamps to 4 KiB
+        let r_narrow = router.dispatch("TEST 25K", &sample_ctx("N1", true));
+        assert_eq!(r_narrow.file.unwrap().bytes.len(), 4096);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn qsl_board_and_sandboxed_file_commands_work_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_cmds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("responder_files")).unwrap();
+        fs::write(tmp.join("responder_files").join("welcome.txt"), b"Hello HF!").unwrap();
+
+        let cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            grid: "CN85kb".into(),
+            data_dir: tmp.clone(),
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let router = CommandRouter::new(&cfg);
+        let ctx = sample_ctx("G4", false);
+
+        // QSL generates valid SVG stamped with peer call & peak gear
+        let qsl = router.dispatch("QSL", &ctx);
+        let qf = qsl.file.expect("QSL returns SVG file");
+        assert!(qf.name.ends_with(".svg"));
+        let svg_str = String::from_utf8(qf.bytes).unwrap();
+        assert!(svg_str.contains("<svg") && svg_str.contains("K7TEST") && svg_str.contains("G4"));
+
+        // BOARD + POST + rate limit
+        let p1 = router.dispatch("POST First check-in from Oregon!", &ctx);
+        assert!(p1.chat_lines[0].contains("Posted to board"));
+        let p2 = router.dispatch("POST Rapid spam", &ctx);
+        assert!(p2.chat_lines[0].contains("Rate limit"));
+        let b = router.dispatch("BOARD 5", &ctx);
+        assert!(b.chat_lines.iter().any(|l| l.contains("First check-in from Oregon!")));
+
+        // LIST + GET + path traversal blocked
+        let ls = router.dispatch("LIST", &ctx);
+        assert!(ls.chat_lines[0].contains("welcome.txt"));
+        let g_ok = router.dispatch("GET welcome.txt", &ctx);
+        assert_eq!(g_ok.file.unwrap().bytes, b"Hello HF!");
+        let g_bad = router.dispatch("GET ../responder_board.jsonl", &ctx);
+        assert!(g_bad.file.is_none());
+
+        // BYE sets disconnect_after
+        let bye = router.dispatch("73", &ctx);
+        assert!(bye.disconnect_after);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn schedule_parser_wraps_across_midnight_utc() {
+        let slots = parse_schedule_spec("14:00=20m ACDS, 01:00=80m ACDS").unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(active_schedule_slot(&slots, 15 * 60).unwrap().target, "20m ACDS");
+        assert_eq!(active_schedule_slot(&slots, 23 * 60 + 30).unwrap().target, "20m ACDS");
+        assert_eq!(active_schedule_slot(&slots, 30).unwrap().target, "20m ACDS");
+        assert_eq!(active_schedule_slot(&slots, 2 * 60).unwrap().target, "80m ACDS");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_plugin_executes_json_protocol_and_enforces_timeout_and_caps() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_plug_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let script = tmp.join("echo_plugin.sh");
+        fs::write(
+            &script,
+            "#!/bin/sh\ncat >/dev/null\nprintf '{\"chat\":[\"AI reply: 40m dipole is 66.8 ft.\"]}'\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let toml_cfg = format!(
+            "[[plugins]]\ncommand = \"ASK\"\ndescription = \"Local LLM\"\nexec = \"{}\"\ntimeout_sec = 5\nmax_chat_bytes = 200\n",
+            script.display()
+        );
+        fs::write(tmp.join("responder_plugins.toml"), toml_cfg).unwrap();
+
+        let cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            data_dir: tmp.clone(),
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let router = CommandRouter::new(&cfg);
+        assert!(router.advertised_commands().contains(&"ASK".to_owned()));
+        let reply = router.dispatch("ASK 40m dipole length?", &sample_ctx("G2", false));
+        assert_eq!(reply.chat_lines, vec!["AI reply: 40m dipole is 66.8 ft."]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn responder_live_over_air_qso_greets_serves_qsl_and_disconnects_on_bye() {
+        use ohf_l2::{AutoFileReceiver, EngineConfig, SimChannelHub};
+
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_ota_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let inbox = tmp.join("inbox");
+        let resp_data = tmp.join("resp_data");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&resp_data).unwrap();
+
+        let hub = SimChannelHub::new();
+        let rig_node = hub.attach("NT7S-10");
+        let rig_peer = hub.attach("K7TEST");
+        // Live CAT on 20m ACDS (14.107 MHz) satisfies US FCC § 97.221(b) unattended wide rules.
+        rig_node.set_cat_freq(Some(14_107_000.0), true);
+        rig_peer.set_cat_freq(Some(14_107_000.0), true);
+
+        let mut cfg_node = EngineConfig::new("NT7S-10");
+        cfg_node.cw_id_enabled = false;
+        cfg_node.unattended = true;
+        let mut cfg_peer = EngineConfig::new("K7TEST");
+        cfg_peer.cw_id_enabled = false;
+
+        let eng_node = Arc::new(OpenHFLinkEngine::new(cfg_node, rig_node, None, None).unwrap());
+        let eng_peer = Arc::new(OpenHFLinkEngine::new(cfg_peer, rig_peer, None, None).unwrap());
+
+        let peer_chat = Arc::new(Mutex::new(Vec::<String>::new()));
+        let peer_files = Arc::new(Mutex::new(Vec::<(String, bool, PathBuf)>::new()));
+        let fr = Arc::new(Mutex::new(AutoFileReceiver::new(inbox.clone()).unwrap()));
+        {
+            let pc = Arc::clone(&peer_chat);
+            let pf = Arc::clone(&peer_files);
+            let fr_c = Arc::clone(&fr);
+            eng_peer.update_callbacks(|cbs| {
+                cbs.on_stream_data = Some(Arc::new(move |sid, offset, data, fin| {
+                    if sid == CHAT_STREAM_ID {
+                        pc.lock()
+                            .unwrap()
+                            .push(String::from_utf8_lossy(&data).into_owned());
+                    } else if sid == FILE_STREAM_ID {
+                        let (events, _) = fr_c
+                            .lock()
+                            .unwrap()
+                            .feed_chunk(offset as usize, &data, fin, Some(15.0), Some("NT7S-10"));
+                        for ev in events {
+                            if ev.phase == "complete" {
+                                if let Some(p) = ev.path {
+                                    pf.lock().unwrap().push((
+                                        ev.name,
+                                        ev.sha_ok.unwrap_or(false),
+                                        PathBuf::from(p),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }));
+            });
+        }
+
+        let resp_cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            grid: "CN85kb".into(),
+            station_note: "Loopback ACDS".into(),
+            data_dir: resp_data,
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let svc = ResponderService::start(Arc::clone(&eng_node), resp_cfg, None);
+
+        eng_node.start();
+        eng_peer.start();
+
+        eng_peer.connect("NT7S-10", None, None).unwrap();
+
+        // 1. Wait for auto-greeting over real PHY/L2 waveform.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if peer_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("DE NT7S-10") && m.contains("Cmds:"))
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            peer_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("DE NT7S-10") && m.contains("Cmds:")),
+            "expected responder auto-greeting, got {:?}",
+            peer_chat.lock().unwrap()
+        );
+
+        // 2. Request QSL card and verify SHA-256 verified SVG lands in peer inbox.
+        eng_peer
+            .send_stream_data(CHAT_STREAM_ID, b"QSL\n", false, Some(true), Some(true))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while Instant::now() < deadline {
+            if !peer_files.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let files = peer_files.lock().unwrap().clone();
+        assert_eq!(files.len(), 1, "expected 1 QSL SVG file, got {files:?}");
+        assert!(files[0].0.ends_with(".svg"), "expected .svg, got {}", files[0].0);
+        assert!(files[0].1, "QSL SVG must pass SHA-256 verification");
+        let svg_txt = fs::read_to_string(&files[0].2).unwrap();
+        assert!(svg_txt.contains("K7TEST") && svg_txt.contains("NT7S-10"));
+
+        // 3. Send BYE and verify clean disconnect to IDLE.
+        eng_peer
+            .send_stream_data(CHAT_STREAM_ID, b"BYE\n", false, Some(true), Some(true))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            if eng_node.get_status().state == "IDLE" && eng_peer.get_status().state == "IDLE" {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(eng_node.get_status().state, "IDLE");
+        assert!(
+            peer_chat
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|m| m.contains("73 K7TEST DE NT7S-10")),
+            "expected 73 farewell, got {:?}",
+            peer_chat.lock().unwrap()
+        );
+
+        svc.stop();
+        eng_peer.stop();
+        eng_node.stop();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

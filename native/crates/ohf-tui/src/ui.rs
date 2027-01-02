@@ -1028,6 +1028,15 @@ fn render_queue_and_logs(
         (None, _, _) => "OFF".into(),
     };
     let active_bp = &st.active_bandplan().profile;
+    let resp_tag = if st
+        .link_status
+        .as_ref()
+        .is_some_and(|l| l.responder_enabled)
+    {
+        " | ACDS:ON"
+    } else {
+        ""
+    };
     let presets: String = active_bp
         .all_calling_presets()
         .into_iter()
@@ -1040,10 +1049,10 @@ fn render_queue_and_logs(
         .join(" ");
     let conflict_warn = st.config.tnc_port_conflict_warning();
     let bar_text = if let Some(ref warn) = conflict_warn {
-        format!("Winlink/Pat: {wl_state} | KISS: {kiss_state} | CONFLICT: {warn}")
+        format!("Winlink/Pat: {wl_state} | KISS: {kiss_state}{resp_tag} | CONFLICT: {warn}")
     } else {
         format!(
-            "Winlink/Pat: {wl_state} | KISS: {kiss_state} | [{}] Presets (f=cycle, b=Beacon): {presets}",
+            "Winlink/Pat: {wl_state} | KISS: {kiss_state}{resp_tag} | [{}] Presets (f=cycle, b=Beacon): {presets}",
             active_bp.id
         )
     };
