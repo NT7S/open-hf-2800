@@ -163,6 +163,7 @@ pub struct OhfGuiApp {
     live_nodes: Arc<Mutex<ohf_app::LiveNodesSnapshot>>,
     live_nodes_loading: Arc<AtomicBool>,
     live_nodes_fetched_at: Option<std::time::Instant>,
+    live_nodes_last_url: String,
 }
 
 /// fix11: does the Setup "Auto-expire pending TX" value differ from what the running daemon reports?
@@ -343,6 +344,7 @@ impl OhfGuiApp {
             live_nodes: Arc::new(Mutex::new(ohf_app::LiveNodesSnapshot::default())),
             live_nodes_loading: Arc::new(AtomicBool::new(false)),
             live_nodes_fetched_at: None,
+            live_nodes_last_url: String::new(),
         };
         if !is_capture {
             // Always populate local audio & serial device lists immediately on startup,
@@ -360,7 +362,18 @@ impl OhfGuiApp {
     }
 
     fn trigger_live_nodes_refresh(&mut self, force: bool, ctx: &egui::Context) {
-        if !force {
+        let base_url = {
+            let st = self.ctrl.state.lock().unwrap();
+            let u = st.config.responder_nodes_url.trim().to_owned();
+            if u.is_empty() {
+                ohf_app::DEFAULT_LIVE_NODES_URL.to_owned()
+            } else {
+                u
+            }
+        };
+        let url_changed = self.live_nodes_last_url != base_url;
+        let had_error = self.live_nodes.lock().unwrap().error.is_some();
+        if !force && !url_changed && !had_error {
             if let Some(prev) = self.live_nodes_fetched_at {
                 if prev.elapsed() < std::time::Duration::from_secs(30) {
                     return;
@@ -374,16 +387,9 @@ impl OhfGuiApp {
         {
             return;
         }
+        self.live_nodes_last_url = base_url.clone();
         self.live_nodes_fetched_at = Some(std::time::Instant::now());
-        let base_url = {
-            let st = self.ctrl.state.lock().unwrap();
-            let u = st.config.responder_nodes_url.trim().to_owned();
-            if u.is_empty() {
-                ohf_app::DEFAULT_LIVE_NODES_URL.to_owned()
-            } else {
-                u
-            }
-        };
+        self.live_nodes.lock().unwrap().error = None;
         let slot = Arc::clone(&self.live_nodes);
         let loading = Arc::clone(&self.live_nodes_loading);
         let ctx_c = ctx.clone();
@@ -393,7 +399,9 @@ impl OhfGuiApp {
                     *slot.lock().unwrap() = snap;
                 }
                 Err(err) => {
-                    slot.lock().unwrap().error = Some(err);
+                    let mut g = slot.lock().unwrap();
+                    g.error = Some(err);
+                    g.online = 0;
                 }
             }
             loading.store(false, Ordering::SeqCst);
@@ -404,15 +412,22 @@ impl OhfGuiApp {
     /// True when all Setup tab inputs pass validation (shared between Setup Save buttons and
     /// top-HUD Start/Retry so invalid Setup drafts are never persisted to `client.toml`).
     fn is_setup_valid(&self) -> bool {
-        let (ml_telem_url_ok, ohfd_dir_web_url_ok) = {
+        let (ml_telem_url_ok, ohfd_dir_web_url_ok, resp_nodes_url_ok, resp_sched_ok) = {
             let st = self.ctrl.state.lock().unwrap();
             let cfg = &st.config;
+            let active_prof = &st.active_bandplan().profile;
             (
                 cfg.ml_telemetry_url.trim().is_empty()
                     || ohf_app::config::is_valid_ml_telemetry_url(&cfg.ml_telemetry_url),
                 !cfg.ohfd_directory_enabled
                     || cfg.ohfd_directory_web_url.trim().is_empty()
                     || ohf_app::config::is_valid_public_https_url(&cfg.ohfd_directory_web_url),
+                !cfg.responder_enabled
+                    || cfg.responder_nodes_url.trim().is_empty()
+                    || ohf_app::config::is_valid_ml_telemetry_url(&cfg.responder_nodes_url),
+                !cfg.responder_enabled
+                    || ohf_app::validate_responder_schedule(&cfg.responder_schedule, active_prof)
+                        .is_ok(),
             )
         };
         self.tx_expire_err.is_none()
@@ -421,6 +436,8 @@ impl OhfGuiApp {
             && self.aprs_port_err.is_none()
             && ml_telem_url_ok
             && ohfd_dir_web_url_ok
+            && resp_nodes_url_ok
+            && resp_sched_ok
     }
 
     /// Persist `first_run_complete = true` from a HUD Start/Retry click only when Setup inputs
@@ -1485,6 +1502,17 @@ impl OhfGuiApp {
                 } else {
                     "Live Nodes".to_owned()
                 };
+                let active_dir_host = self
+                    .live_nodes_last_url
+                    .trim()
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .split('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("ohf2800.org")
+                    .to_owned();
+                let can_qsy_connect = daemon_connected && fast_qso_in_flight.is_none();
                 let mut picked_node: Option<ohf_app::LiveNodeEntry> = None;
                 let mut want_refresh = false;
                 let mut force_refresh = false;
@@ -1492,10 +1520,11 @@ impl OhfGuiApp {
                     RichText::new(nodes_label).color(Color32::from_rgb(125, 235, 195)),
                     |ui| {
                         want_refresh = true;
-                        ui.set_min_width(340.0);
+                        ui.set_min_width(360.0);
+                        ui.set_max_width(540.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Live ACDS Responders (ohf2800.org)")
+                                RichText::new(format!("Live ACDS Responders ({active_dir_host})"))
                                     .strong()
                                     .size(11.5),
                             );
@@ -1506,9 +1535,21 @@ impl OhfGuiApp {
                                 force_refresh = true;
                             }
                         });
-                        if let Some(ref err) = nodes_snap.error {
+                        if !can_qsy_connect {
                             ui.label(
-                                RichText::new(err)
+                                RichText::new(if !daemon_connected {
+                                    "Modem offline — start/connect daemon to QSY & Connect."
+                                } else {
+                                    "Fast-QSO TX in progress — wait before QSY & Connect."
+                                })
+                                .size(10.5)
+                                .color(Color32::from_rgb(245, 185, 110)),
+                            );
+                        }
+                        if let Some(ref err) = nodes_snap.error {
+                            let short_err: String = err.chars().take(120).collect();
+                            ui.label(
+                                RichText::new(short_err)
                                     .size(10.5)
                                     .color(Color32::from_rgb(245, 175, 100)),
                             );
@@ -1525,53 +1566,63 @@ impl OhfGuiApp {
                                 .color(Color32::from_rgb(155, 170, 185)),
                             );
                         } else {
-                            for n in &nodes_snap.nodes {
-                                let mhz = n.dial_hz as f64 / 1e6;
-                                let mode_s = if n.is_narrow() { "OHF500" } else { "OHF2800" };
-                                let state_s = if !n.online {
-                                    "RECENT"
-                                } else if n.is_in_qso() {
-                                    "IN QSO"
-                                } else {
-                                    "IDLE"
-                                };
-                                let col = if !n.online {
-                                    Color32::from_rgb(145, 155, 168)
-                                } else if n.is_in_qso() {
-                                    Color32::from_rgb(255, 200, 110)
-                                } else {
-                                    Color32::from_rgb(120, 240, 185)
-                                };
-                                let row = format!(
-                                    "{:<9} {:>4} {:>7.4} MHz  {:<7} [{state_s}]  {}",
-                                    n.callsign,
-                                    n.band,
-                                    mhz,
-                                    mode_s,
-                                    n.station_note
-                                );
-                                let tip = format!(
-                                    "1-click QSY to {mhz:.4} MHz ({mode_s}) & Connect to {}\nCmds: {}{}",
-                                    n.callsign,
-                                    n.commands.join(", "),
-                                    if n.schedule_note.is_empty() {
-                                        String::new()
-                                    } else {
-                                        format!("\nSchedule: {}", n.schedule_note)
+                            egui::ScrollArea::vertical()
+                                .id_salt("live_nodes_menu_scroll")
+                                .max_height(320.0)
+                                .show(ui, |ui| {
+                                    for n in &nodes_snap.nodes {
+                                        let mhz = n.dial_hz as f64 / 1e6;
+                                        let mode_s = if n.is_narrow() { "OHF500" } else { "OHF2800" };
+                                        let state_s = if !n.online {
+                                            "OFFLINE"
+                                        } else if n.is_in_qso() {
+                                            "IN QSO"
+                                        } else {
+                                            "IDLE"
+                                        };
+                                        let col = if !n.online {
+                                            Color32::from_rgb(145, 155, 168)
+                                        } else if n.is_in_qso() {
+                                            Color32::from_rgb(255, 200, 110)
+                                        } else {
+                                            Color32::from_rgb(120, 240, 185)
+                                        };
+                                        let note_trunc: String =
+                                            n.station_note.chars().take(42).collect();
+                                        let row = format!(
+                                            "{:<9} {:>4} {:>7.4} MHz  {:<7} [{state_s}]  {note_trunc}",
+                                            n.callsign, n.band, mhz, mode_s,
+                                        );
+                                        let tip = format!(
+                                            "{}QSY to {mhz:.4} MHz ({mode_s}) & Connect to {}\nCmds: {}{}",
+                                            if n.online { "1-click " } else { "Last seen offline — click to " },
+                                            n.callsign,
+                                            n.commands.join(", "),
+                                            if n.schedule_note.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!("\nSchedule: {}", n.schedule_note)
+                                            }
+                                        );
+                                        let clicked = ui
+                                            .add_enabled(
+                                                can_qsy_connect && n.dial_hz >= 1_800_000,
+                                                egui::Button::selectable(
+                                                    false,
+                                                    RichText::new(row)
+                                                        .monospace()
+                                                        .size(11.0)
+                                                        .color(col),
+                                                ),
+                                            )
+                                            .on_hover_text(tip)
+                                            .clicked();
+                                        if clicked {
+                                            picked_node = Some(n.clone());
+                                            ui.close();
+                                        }
                                     }
-                                );
-                                if ui
-                                    .selectable_label(
-                                        false,
-                                        RichText::new(row).monospace().size(11.0).color(col),
-                                    )
-                                    .on_hover_text(tip)
-                                    .clicked()
-                                {
-                                    picked_node = Some(n.clone());
-                                    ui.close();
-                                }
-                            }
+                                });
                         }
                     },
                 );
@@ -1584,15 +1635,8 @@ impl OhfGuiApp {
                     self.trigger_live_nodes_refresh(false, ui.ctx());
                 }
                 if let Some(node) = picked_node {
-                    let target_mode = if node.is_narrow() {
-                        CallingMode::Narrow
-                    } else {
-                        CallingMode::Wide
-                    };
                     if node.dial_hz > 0 {
-                        let hz = node.dial_hz as f64;
-                        self.freq_mhz_input = format!("{:.4}", hz / 1e6);
-                        self.ctrl.select_calling_preset(hz, target_mode);
+                        self.freq_mhz_input = format!("{:.4}", node.dial_hz as f64 / 1e6);
                     }
                     self.connect_peer_input = node.callsign.clone();
                     self.connect_gear = if node.is_narrow() {
@@ -1600,12 +1644,10 @@ impl OhfGuiApp {
                     } else {
                         "G2".into()
                     };
-                    let tx_carrier = effective_tx_carrier_hz(&self.connect_gear, active_slot);
-                    self.ctrl.connect_peer(
-                        node.callsign,
-                        Some(self.connect_gear.clone()),
-                        Some(tx_carrier),
-                    );
+                    let narrow = node.is_narrow();
+                    // Serialized QSY + settle + CONNECT on one thread holding qsy_mu.
+                    self.ctrl
+                        .qsy_and_connect_node(node.callsign, node.dial_hz, narrow);
                 }
             }
             egui::ComboBox::from_id_salt("init_gear")
@@ -2214,6 +2256,7 @@ impl OhfGuiApp {
                                                                     .strong()
                                                                     .color(Color32::WHITE),
                                                             )
+                                                            .small()
                                                             .fill(if is_qsl_or_img {
                                                                 Color32::from_rgb(24, 102, 78)
                                                             } else {
@@ -2224,9 +2267,6 @@ impl OhfGuiApp {
                                                                 .on_hover_cursor(
                                                                     egui::CursorIcon::PointingHand,
                                                                 )
-                                                                .on_hover_text(format!(
-                                                                    "Click to open {p}"
-                                                                ))
                                                                 .clicked()
                                                             {
                                                                 open_in_file_manager(p);
@@ -5335,6 +5375,7 @@ impl OhfGuiApp {
                             dial_opt,
                             cat_ok,
                             narrow_now,
+                            None,
                         );
                         let (bg, fg) = match comp.level {
                             ohf_app::AcdsComplianceLevel::OkWide => (
@@ -5390,26 +5431,41 @@ impl OhfGuiApp {
                                 );
                             });
                             ui.horizontal_wrapped(|ui| {
-                                let mut wide_min = (cfg.responder_max_wide_sec / 60).clamp(1, 120) as u32;
-                                ui.label("Max QSO Wide (min):");
+                                let mut wide_min = ((cfg.responder_max_wide_sec + 30) / 60).clamp(1, 120) as u32;
+                                ui.label("Max QSO Wide:");
                                 if ui
-                                    .add(egui::DragValue::new(&mut wide_min).range(1..=120))
+                                    .add(
+                                        egui::DragValue::new(&mut wide_min)
+                                            .range(1..=120)
+                                            .suffix(" min")
+                                            .update_while_editing(false),
+                                    )
                                     .changed()
                                 {
                                     cfg.responder_max_wide_sec = u64::from(wide_min) * 60;
                                 }
-                                let mut narrow_min = (cfg.responder_max_narrow_sec / 60).clamp(1, 120) as u32;
-                                ui.label("Narrow (min):");
+                                let mut narrow_min = ((cfg.responder_max_narrow_sec + 30) / 60).clamp(1, 120) as u32;
+                                ui.label("Narrow:");
                                 if ui
-                                    .add(egui::DragValue::new(&mut narrow_min).range(1..=120))
+                                    .add(
+                                        egui::DragValue::new(&mut narrow_min)
+                                            .range(1..=120)
+                                            .suffix(" min")
+                                            .update_while_editing(false),
+                                    )
                                     .changed()
                                 {
                                     cfg.responder_max_narrow_sec = u64::from(narrow_min) * 60;
                                 }
                                 let mut idle_s = cfg.responder_idle_sec.clamp(15, 600) as u32;
-                                ui.label("Idle (s):");
+                                ui.label("Idle:");
                                 if ui
-                                    .add(egui::DragValue::new(&mut idle_s).range(15..=600))
+                                    .add(
+                                        egui::DragValue::new(&mut idle_s)
+                                            .range(15..=600)
+                                            .suffix(" s")
+                                            .update_while_editing(false),
+                                    )
                                     .changed()
                                 {
                                     cfg.responder_idle_sec = u64::from(idle_s);
@@ -5423,18 +5479,44 @@ impl OhfGuiApp {
                                         .hint_text("03:00=80m ACDS,14:00=20m ACDS"),
                                 );
                             });
+                            if let Err(sched_err) =
+                                ohf_app::validate_responder_schedule(&cfg.responder_schedule, bp_prof)
+                            {
+                                ui.label(
+                                    RichText::new(sched_err)
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(245, 165, 95)),
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Nodes directory:");
-                                ui.add(
+                                let nurl_resp = ui.add(
                                     egui::TextEdit::singleline(&mut cfg.responder_nodes_url)
                                         .desired_width(210.0)
                                         .hint_text("https://ohf2800.org (blank = off)"),
                                 );
+                                if nurl_resp.changed() {
+                                    cfg.responder_nodes_url
+                                        .retain(|c| !c.is_whitespace() && !c.is_ascii_control());
+                                }
                                 if ui.small_button("Use ohf2800.org").clicked() {
                                     cfg.responder_nodes_url =
                                         ohf_app::DEFAULT_LIVE_NODES_URL.to_owned();
                                 }
                             });
+                            if !cfg.responder_nodes_url.trim().is_empty()
+                                && !ohf_app::config::is_valid_ml_telemetry_url(
+                                    &cfg.responder_nodes_url,
+                                )
+                            {
+                                ui.label(
+                                    RichText::new(
+                                        "Nodes directory URL must be https://... with no userinfo (or http://localhost / http://127.0.0.1 for local testing).",
+                                    )
+                                    .size(10.0)
+                                    .color(Color32::from_rgb(245, 165, 95)),
+                                );
+                            }
                             ui.horizontal(|ui| {
                                 ui.label("Local WX file:");
                                 ui.add(

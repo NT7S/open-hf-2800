@@ -822,9 +822,10 @@ fn apply_file_config(
     }
 
     // Unattended ACDS Responder
-    if !is_cli_set(matches, "unattended") {
+    if !is_cli_pair_set(matches, "unattended", "no_unattended") {
         if let Some(v) = cfg.unattended {
             cli.unattended = v;
+            cli.no_unattended = !v;
         }
     }
     if !is_cli_pair_set(matches, "responder", "no_responder") {

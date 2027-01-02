@@ -29,7 +29,7 @@
       "revision": "2027-01-01",
       "effective_date": "2026-01-01",
       "file": "iaru-r1.toml",
-      "sha256": "5c339c405357fa838986cb83200b4844e0169f353aa93a4323e8459c10c7f1c9",
+      "sha256": "3d31cb2078b59ec5bb9c2cad96ac103b1d826cf500a386ff838fac28c30d0a1a",
       "summary": "General IARU Region 1 HF bandplan (2.7 kHz wide & 500 Hz narrow segments, WRC-15 60m, 10-min ID)."
     },
     {
@@ -39,7 +39,7 @@
       "revision": "2027-01-01",
       "effective_date": "2026-01-01",
       "file": "iaru-r2.toml",
-      "sha256": "87abc785db57e925408375ea83fea444d65ca4500dc6172a0dd8ea1082e47e39",
+      "sha256": "a7a76450b0b4426e7a680ad638d5a0ba51295203abe9e22caf00f4b47ac0b473",
       "summary": "General IARU Region 2 HF bandplan for Americas outside the US (WRC-15 60m, 2.7 kHz / 500 Hz advisory tiers)."
     },
     {
@@ -49,7 +49,7 @@
       "revision": "2027-01-01",
       "effective_date": "2026-01-01",
       "file": "iaru-r3.toml",
-      "sha256": "4fea835433c0fe036c51051289ab12ba61c604354b5389446c0e94c8d6266d1e",
+      "sha256": "b11f4c81e4be76c5b8ac5620a56ec347721f868dc0d900a6d8ff409f97a34d64",
       "summary": "General IARU Region 3 HF bandplan (Asia-Pacific, 2.7 kHz wide & 500 Hz narrow tiers, WRC-15 60m)."
     },
     {

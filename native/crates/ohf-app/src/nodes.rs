@@ -1,9 +1,10 @@
-//! Live ACDS Responder Nodes directory client (`https://ohf2800.org/api/v1/nodes`)
-//! and live regional ACDS RF-passband compliance badge helper.
+//! Live ACDS Responder Nodes directory client (`https://ohf2800.org/api/v1/nodes`),
+//! responder schedule validator, and live regional ACDS RF-passband compliance badge helper.
 
+use std::collections::HashSet;
 use std::process::Command;
 
-use ohf_proto::{BandplanProfile, UnattendedRule};
+use ohf_proto::{BandplanProfile, EmissionMode, UnattendedRule};
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_LIVE_NODES_URL: &str = "https://ohf2800.org";
@@ -117,11 +118,11 @@ pub fn fetch_live_nodes(base_url: &str) -> Result<LiveNodesSnapshot, String> {
     } else {
         format!("{base}/api/v1/nodes")
     };
-    if !url.starts_with("https://")
-        && !url.starts_with("http://127.0.0.1")
-        && !url.starts_with("http://localhost")
-    {
-        return Err("Nodes directory URL must use https:// (or localhost for testing)".into());
+    if !crate::config::is_valid_ml_telemetry_url(&url) {
+        return Err(
+            "Nodes directory URL must be https://... (no userinfo) or exact http://localhost / http://127.0.0.1"
+                .into(),
+        );
     }
 
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
@@ -130,8 +131,13 @@ pub fn fetch_live_nodes(base_url: &str) -> Result<LiveNodesSnapshot, String> {
         "-fsSL",
         "--max-time",
         "8",
+        "--max-filesize",
+        "262144",
+        "--proto",
+        "=http,https",
         "-H",
         "Accept: application/json",
+        "--",
         &url,
     ]);
     #[cfg(windows)]
@@ -156,6 +162,57 @@ pub fn fetch_live_nodes(base_url: &str) -> Result<LiveNodesSnapshot, String> {
     parse_live_nodes_json(&body)
 }
 
+/// Validate a Setup UTC band schedule string (`"03:00=80m ACDS,14:00=20m ACDS"`) against `profile`.
+pub fn validate_responder_schedule(raw: &str, profile: &BandplanProfile) -> Result<(), String> {
+    let trimmed_all = raw.trim();
+    if trimmed_all.is_empty() {
+        return Ok(());
+    }
+    let mut seen_mins = HashSet::new();
+    for item in trimmed_all.split(',') {
+        let entry = item.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((hhmm, target)) = entry.split_once('=') else {
+            return Err(format!(
+                "Invalid entry '{entry}' — expected HH:MM=<preset or MHz>"
+            ));
+        };
+        let Some((hh_s, mm_s)) = hhmm.trim().split_once(':') else {
+            return Err(format!("Invalid UTC time '{}' — expected HH:MM", hhmm.trim()));
+        };
+        let hh: u16 = hh_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid hour in '{hhmm}'"))?;
+        let mm: u16 = mm_s
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid minute in '{hhmm}'"))?;
+        if hh >= 24 || mm >= 60 {
+            return Err(format!("UTC time out of range in '{hhmm}'"));
+        }
+        let mins = hh * 60 + mm;
+        if !seen_mins.insert(mins) {
+            return Err(format!("Duplicate UTC timestamp '{:02}:{:02}'", hh, mm));
+        }
+        let tgt = target.trim();
+        if tgt.is_empty() {
+            return Err(format!("Missing target after '=' in '{entry}'"));
+        }
+        if profile.resolve_calling_preset(tgt).is_none()
+            && crate::adif::parse_qsy_input_hz(tgt).is_none()
+        {
+            return Err(format!(
+                "Target '{tgt}' is not a known preset in profile '{}' or a valid MHz frequency",
+                profile.id
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AcdsComplianceLevel {
     OkWide,
@@ -171,13 +228,55 @@ pub struct AcdsComplianceStatus {
     pub detail: String,
 }
 
-/// Evaluate whether the current `(profile, dial_hz, cat_live, narrow_only)` configuration
-/// sits inside an authorized unattended ACDS subband.
+/// Check whether `[lo, hi]` is completely covered by the union of contiguous segments matching `pred`
+/// (matching `ohf-l2::regulatory::covered_by_segments` with 1.0 Hz tolerance).
+fn covered_by_segments<F>(profile: &BandplanProfile, lo: f64, hi: f64, pred: F) -> bool
+where
+    F: Fn(&ohf_proto::SegmentDef) -> bool,
+{
+    let mut intervals: Vec<(f64, f64)> = Vec::new();
+    for b in &profile.bands {
+        if hi < b.edges_hz[0] as f64 || lo > b.edges_hz[1] as f64 {
+            continue;
+        }
+        for seg in &b.segments {
+            if !pred(seg) {
+                continue;
+            }
+            let s_lo = seg.lo_hz as f64;
+            let s_hi = seg.hi_hz as f64;
+            if s_hi + 1.0 >= lo && s_lo - 1.0 <= hi {
+                intervals.push((s_lo, s_hi));
+            }
+        }
+    }
+    if intervals.is_empty() {
+        return false;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let cov_lo = intervals[0].0;
+    let mut cov_hi = intervals[0].1;
+    if cov_lo > lo + 1.0 {
+        return false;
+    }
+    for (s_lo, s_hi) in intervals.into_iter().skip(1) {
+        if s_lo <= cov_hi + 1.0 {
+            cov_hi = cov_hi.max(s_hi);
+        } else {
+            break;
+        }
+    }
+    cov_lo <= lo + 1.0 && cov_hi + 1.0 >= hi
+}
+
+/// Evaluate whether the current `(profile, dial_hz, cat_live, narrow_only, carrier_hz)` configuration
+/// sits inside an authorized unattended ACDS subband (aligned with `ohf-l2/src/regulatory.rs`).
 pub fn evaluate_acds_compliance(
     profile: &BandplanProfile,
     dial_hz: Option<f64>,
     cat_live: bool,
     narrow_only: bool,
+    carrier_hz: Option<f64>,
 ) -> AcdsComplianceStatus {
     if profile.rules.unattended_requires_cat && !cat_live {
         return AcdsComplianceStatus {
@@ -197,51 +296,104 @@ pub fn evaluate_acds_compliance(
         };
     };
 
-    if let Some(vhf) = profile.rules.unattended_vhf_above_hz {
-        if dial >= vhf as f64 {
-            return AcdsComplianceStatus {
-                level: AcdsComplianceLevel::OkWide,
-                badge: "VHF/UHF ACDS OK".into(),
-                detail: format!("{:.4} MHz is above VHF/UHF ACDS threshold.", dial / 1e6),
-            };
-        }
-    }
-
     let wide_bw = profile.rules.wide_max_bw_hz as f64;
     let narrow_bw = profile.rules.narrow_max_bw_hz as f64;
+    let eff_carrier = if narrow_only {
+        carrier_hz.filter(|f| f.is_finite() && *f >= 300.0 && *f <= 3000.0).unwrap_or(1500.0)
+    } else {
+        1500.0
+    };
     let wide_lo = dial + 1500.0 - wide_bw / 2.0;
     let wide_hi = dial + 1500.0 + wide_bw / 2.0;
-    let narrow_lo = dial + 1500.0 - narrow_bw / 2.0;
-    let narrow_hi = dial + 1500.0 + narrow_bw / 2.0;
+    let narrow_lo = dial + eff_carrier - narrow_bw / 2.0;
+    let narrow_hi = dial + eff_carrier + narrow_bw / 2.0;
+    let (active_lo, active_hi) = if narrow_only {
+        (narrow_lo, narrow_hi)
+    } else {
+        (wide_lo, wide_hi)
+    };
 
+    // Match band by dial or RF overlap, and check channelized bands / keepouts first.
     let mut band_name = "";
-    let mut wide_ok = false;
-    let mut narrow_ok = false;
+    let mut channel_blocked = false;
+    let mut keepout_or_mode_blocked = false;
     for b in &profile.bands {
-        if dial >= b.edges_hz[0] as f64 && dial <= b.edges_hz[1] as f64 {
+        let b_lo = b.edges_hz[0] as f64;
+        let b_hi = b.edges_hz[1] as f64;
+        if (dial >= b_lo && dial <= b_hi) || (active_hi >= b_lo && active_lo <= b_hi) {
             band_name = &b.band;
+            if !b.channels.is_empty() {
+                let on_ch = b.channels.iter().any(|ch| {
+                    let c_lo = ch.lo_hz as f64;
+                    let c_hi = ch.hi_hz as f64;
+                    active_lo + 1.0 >= c_lo && active_hi <= c_hi + 1.0
+                });
+                if !on_ch {
+                    channel_blocked = true;
+                }
+            }
             for seg in &b.segments {
                 let s_lo = seg.lo_hz as f64;
                 let s_hi = seg.hi_hz as f64;
-                if seg.unattended == UnattendedRule::Wide
-                    && wide_lo >= s_lo
-                    && wide_hi <= s_hi
-                    && seg.max_bw_hz >= profile.rules.wide_max_bw_hz
+                if active_hi > s_lo
+                    && active_lo < s_hi
+                    && (seg.max_bw_hz == 0 || !seg.modes.contains(&EmissionMode::Data))
                 {
-                    wide_ok = true;
-                }
-                if matches!(
-                    seg.unattended,
-                    UnattendedRule::Wide | UnattendedRule::NarrowInterrogation
-                ) && narrow_lo >= s_lo
-                    && narrow_hi <= s_hi
-                    && seg.max_bw_hz >= profile.rules.narrow_max_bw_hz
-                {
-                    narrow_ok = true;
+                    keepout_or_mode_blocked = true;
                 }
             }
         }
     }
+
+    if channel_blocked || keepout_or_mode_blocked {
+        return AcdsComplianceStatus {
+            level: AcdsComplianceLevel::Blocked,
+            badge: "OUTSIDE ACDS".into(),
+            detail: format!(
+                "{:.4} MHz overlaps a keep-out, non-data, or off-channel segment in {}.",
+                dial / 1e6,
+                profile.id
+            ),
+        };
+    }
+
+    // Check VHF/UHF unattended threshold on RF lower edge AFTER keepout/mode/channel checks.
+    if let Some(vhf) = profile.rules.unattended_vhf_above_hz {
+        if active_lo >= vhf as f64 {
+            return if narrow_only {
+                AcdsComplianceStatus {
+                    level: AcdsComplianceLevel::OkNarrow,
+                    badge: "VHF/UHF ACDS OK".into(),
+                    detail: format!(
+                        "{:.4} MHz Narrow passband is above VHF/UHF ACDS threshold.",
+                        dial / 1e6
+                    ),
+                }
+            } else {
+                AcdsComplianceStatus {
+                    level: AcdsComplianceLevel::OkWide,
+                    badge: "VHF/UHF ACDS OK".into(),
+                    detail: format!(
+                        "{:.4} MHz passband is above VHF/UHF ACDS threshold.",
+                        dial / 1e6
+                    ),
+                }
+            };
+        }
+    }
+
+    let wide_ok = covered_by_segments(profile, wide_lo, wide_hi, |seg| {
+        seg.unattended == UnattendedRule::Wide
+            && seg.modes.contains(&EmissionMode::Data)
+            && seg.max_bw_hz >= profile.rules.wide_max_bw_hz
+    });
+    let narrow_ok = covered_by_segments(profile, narrow_lo, narrow_hi, |seg| {
+        matches!(
+            seg.unattended,
+            UnattendedRule::Wide | UnattendedRule::NarrowInterrogation
+        ) && seg.modes.contains(&EmissionMode::Data)
+            && seg.max_bw_hz >= profile.rules.narrow_max_bw_hz
+    });
 
     if wide_ok && !narrow_only {
         AcdsComplianceStatus {
@@ -323,29 +475,52 @@ mod tests {
     }
 
     #[test]
-    fn acds_compliance_badge_validates_us_and_eu_presets() {
+    fn acds_compliance_badge_validates_us_eu_and_contiguous_segment_boundaries() {
         let us = ohf_proto::builtin_profile("us-fcc").unwrap();
         assert_eq!(
-            evaluate_acds_compliance(&us, Some(14_107_000.0), false, false).level,
+            evaluate_acds_compliance(&us, Some(14_107_000.0), false, false, None).level,
             AcdsComplianceLevel::Blocked
         );
         assert_eq!(
-            evaluate_acds_compliance(&us, Some(14_107_000.0), true, false).level,
+            evaluate_acds_compliance(&us, Some(14_107_000.0), true, false, None).level,
             AcdsComplianceLevel::OkWide
         );
         assert_eq!(
-            evaluate_acds_compliance(&us, Some(10_142_000.0), true, true).level,
+            evaluate_acds_compliance(&us, Some(10_142_000.0), true, true, None).level,
             AcdsComplianceLevel::OkNarrow
         );
         assert_eq!(
-            evaluate_acds_compliance(&us, Some(14_145_000.0), true, false).level,
+            evaluate_acds_compliance(&us, Some(14_145_000.0), true, false, None).level,
             AcdsComplianceLevel::WarnNarrowRequired
+        );
+        // Contiguous multi-segment union across US 80m 3.585 MHz boundary (3.58475..3.58525 MHz)
+        assert_eq!(
+            evaluate_acds_compliance(&us, Some(3_583_500.0), true, true, Some(1500.0)).level,
+            AcdsComplianceLevel::OkNarrow
+        );
+        // Above VHF threshold respects narrow_only flag
+        assert_eq!(
+            evaluate_acds_compliance(&us, Some(50_310_000.0), true, true, Some(1500.0)).level,
+            AcdsComplianceLevel::OkNarrow
         );
 
         let eu = ohf_proto::builtin_profile("iaru-r1").unwrap();
         assert_eq!(
-            evaluate_acds_compliance(&eu, Some(3_605_000.0), true, false).level,
+            evaluate_acds_compliance(&eu, Some(3_605_000.0), true, false, None).level,
             AcdsComplianceLevel::OkWide
         );
+    }
+
+    #[test]
+    fn fetch_live_nodes_rejects_url_bypasses_and_schedule_validator_catches_errors() {
+        assert!(fetch_live_nodes("http://127.0.0.1.evil.com").is_err());
+        assert!(fetch_live_nodes("http://localhost@evil.com").is_err());
+        assert!(fetch_live_nodes("https://evil.com@ohf2800.org").is_err());
+
+        let us = ohf_proto::builtin_profile("us-fcc").unwrap();
+        assert!(validate_responder_schedule("03:00=80m ACDS, 14:00=20m ACDS", &us).is_ok());
+        assert!(validate_responder_schedule("03:00=80m ACDS, 03:00=20m ACDS", &us).is_err());
+        assert!(validate_responder_schedule("03:00=40m ACDS", &us).is_err());
+        assert!(validate_responder_schedule("bad format", &us).is_err());
     }
 }

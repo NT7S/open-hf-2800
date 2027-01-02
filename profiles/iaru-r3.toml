@@ -196,22 +196,15 @@ power_note = "WARC band (≤500 Hz narrowband digimodes, no telephony)"
   hi_hz = 10150000
   max_bw_hz = 500
   modes = ["data"]
-  unattended = "narrow_interrogation"
+  unattended = "none"
   enforcement = "bandplan"
-  note = "IARU R3 bandplan: narrowband digimodes ≤500 Hz"
+  note = "IARU R3 bandplan: narrowband digimodes ≤500 Hz (unattended TX not recommended on 30m)"
 
   [[bands.calling]]
   label = "30m N"
   dial_hz = 10145000
   mode = "narrow"
   note = "500 Hz + OHFD (clear of FT8/FT4/JS8/WSPR/PSK31)"
-
-  [[bands.calling]]
-  label = "30m N-ACDS"
-  dial_hz = 10142000
-  mode = "narrow"
-  acds = true
-  note = "IARU R3 30m Narrow ACDS (OHF500 ≤500 Hz)"
 
 [[bands]]
 band = "20m"

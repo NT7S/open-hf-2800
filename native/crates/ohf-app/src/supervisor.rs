@@ -882,7 +882,7 @@ pub(crate) fn build_daemon_args(cfg: &ClientConfig, rigctld_exe: Option<&Path>) 
             args.push(format!("--responder-schedule={sched}"));
         }
         let nurl = cfg.responder_nodes_url.trim();
-        if !nurl.is_empty() {
+        if !nurl.is_empty() && crate::config::is_valid_ml_telemetry_url(nurl) {
             args.push(format!("--responder-nodes-url={nurl}"));
         }
         let wx = cfg.responder_wx_file.trim();

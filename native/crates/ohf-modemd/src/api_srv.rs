@@ -1751,7 +1751,8 @@ impl ApiInner {
                 json!({"ok": true, "cmd": cmd, "aborted": true})
             }
             "RESPONDER_STATUS" => {
-                if let Some(ref svc) = *self.responder.lock().unwrap() {
+                let svc_opt = self.responder.lock().unwrap().clone();
+                if let Some(svc) = svc_opt {
                     let mut obj = svc.status_json().as_object().cloned().unwrap_or_default();
                     obj.insert("ok".into(), json!(true));
                     obj.insert("cmd".into(), json!(cmd));

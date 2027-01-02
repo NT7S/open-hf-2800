@@ -181,8 +181,10 @@ struct Cli {
     profile: String,
     #[arg(long)]
     enforce_bandplan: bool,
-    #[arg(long)]
+    #[arg(long = "unattended", action = ArgAction::SetTrue, overrides_with = "no_unattended")]
     unattended: bool,
+    #[arg(long = "no-unattended", action = ArgAction::SetTrue, overrides_with = "unattended")]
+    no_unattended: bool,
     #[arg(long)]
     ignore_busy: bool,
     #[arg(long, default_value = "normal")]
@@ -1320,6 +1322,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let startup_bandplan = bandplan_profile.clone();
     ecfg.bandplan_profile = bandplan_profile;
     ecfg.enforce_bandplan = cli.enforce_bandplan;
     ecfg.qsy_config.auto_accept_same_band = !cli.no_qsy_auto_same_band;
@@ -2131,6 +2134,137 @@ fn main() -> ExitCode {
             None
         };
 
+    let responder_svc: Option<Arc<responder::ResponderService>> =
+        if cli.responder && !cli.no_responder {
+            let schedule = match responder::parse_schedule_spec(&cli.responder_schedule) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("[ohf-modemd] Invalid --responder-schedule: {e}");
+                    if let Some(m) = managed_rigctld {
+                        m.stop();
+                    }
+                    return ExitCode::from(2);
+                }
+            };
+            let nodes_url = cli.responder_nodes_url.trim().to_owned();
+            if !nodes_url.is_empty() && !responder::is_valid_https_or_loopback_url(&nodes_url) {
+                eprintln!(
+                    "[ohf-modemd] Invalid --responder-nodes-url: must be https://... (no userinfo) or http://localhost / http://127.0.0.1"
+                );
+                if let Some(m) = managed_rigctld {
+                    m.stop();
+                }
+                return ExitCode::from(2);
+            }
+            let data_dir = if cli.portable {
+                loaded_config_path
+                    .as_deref()
+                    .and_then(|p| p.parent())
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        std::env::current_exe()
+                            .ok()
+                            .and_then(|e| e.parent().map(Path::to_path_buf))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("./ohf_data"))
+            } else {
+                ProjectDirs::from("org", "open-hf-2800", "open-hf-2800")
+                    .map(|d| d.data_local_dir().to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("./ohf_data"))
+            };
+            let profiles_root = data_dir.join("profiles");
+            let nodes_token = std::env::var("OHF_NODES_TOKEN")
+                .or_else(|_| std::env::var("OHF_DIRECTORY_TOKEN"))
+                .unwrap_or_default();
+            let resp_cfg = responder::ResponderConfig {
+                enabled: true,
+                callsign: engine.local_callsign(),
+                grid: cli.grid.trim().to_owned(),
+                station_note: cli.responder_note.trim().to_owned(),
+                software_version: build_version(),
+                data_dir,
+                max_session_sec_wide: cli.responder_max_wide_sec.clamp(60, 7200),
+                max_session_sec_narrow: cli.responder_max_narrow_sec.clamp(60, 7200),
+                idle_disconnect_sec: cli.responder_idle_sec.clamp(15, 600),
+                local_wx_file: (!cli.responder_wx_file.trim().is_empty())
+                    .then(|| PathBuf::from(cli.responder_wx_file.trim())),
+                nodes_directory_url: nodes_url,
+                nodes_directory_token: nodes_token.trim().to_owned(),
+                schedule,
+                simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
+                ..responder::ResponderConfig::default()
+            };
+            let eng_qsy = Arc::clone(&engine);
+            let prof_fallback = startup_bandplan.clone();
+            let schedule_qsy_fn: responder::ScheduleQsyFn = Arc::new(move |target: &str| {
+                let st = eng_qsy.get_status();
+                let prof = resolve_profile_arg(&st.profile_id, Some(&profiles_root))
+                    .unwrap_or_else(|_| prof_fallback.clone());
+                if let Some((dial_hz, mode)) = prof.resolve_calling_preset(target) {
+                    let narrow = mode == ohf_proto::CallingMode::Narrow;
+                    if narrow {
+                        // PR #97 safety ordering: tighten to narrow BEFORE QSY, revert if CAT fails.
+                        let prev_narrow = st.narrow_only;
+                        eng_qsy.set_narrow_only(true);
+                        let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
+                        if !ok || detail != "cat" {
+                            eng_qsy.set_narrow_only(prev_narrow);
+                            return Err(if !ok {
+                                detail
+                            } else {
+                                "automated schedule QSY requires live CAT control".into()
+                            });
+                        }
+                        Ok(format!(
+                            "{target} ({:.4} MHz, {})",
+                            actual_hz.unwrap_or(dial_hz) / 1e6,
+                            responder::calling_mode_label(mode)
+                        ))
+                    } else {
+                        // PR #97 safety ordering: QSY via live CAT FIRST, widen ONLY after QSY lands.
+                        let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
+                        if !ok || detail != "cat" {
+                            return Err(if !ok {
+                                detail
+                            } else {
+                                "automated schedule QSY requires live CAT control".into()
+                            });
+                        }
+                        if !eng_qsy.set_narrow_only(false) {
+                            return Err(format!(
+                                "tuned {:.4} MHz but engine refused to unlock wide mode (check profile/narrow lock)",
+                                actual_hz.unwrap_or(dial_hz) / 1e6
+                            ));
+                        }
+                        Ok(format!(
+                            "{target} ({:.4} MHz, {})",
+                            actual_hz.unwrap_or(dial_hz) / 1e6,
+                            responder::calling_mode_label(mode)
+                        ))
+                    }
+                } else {
+                    let hz = ohf_rig::parse_freq_input_hz(target)?;
+                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(hz);
+                    if ok && detail == "cat" {
+                        Ok(format!("{:.4} MHz", actual_hz.unwrap_or(hz) / 1e6))
+                    } else if !ok {
+                        Err(detail)
+                    } else {
+                        Err("automated schedule QSY requires live CAT control".into())
+                    }
+                }
+            });
+            let svc = responder::ResponderService::start(
+                Arc::clone(&engine),
+                resp_cfg,
+                Some(schedule_qsy_fn),
+            );
+            api.set_responder(Arc::clone(&svc));
+            Some(svc)
+        } else {
+            None
+        };
+
     engine.start();
 
     let ack_gateway_svc: Option<ack_gateway::OhfdAckGateway> =
@@ -2237,78 +2371,6 @@ fn main() -> ExitCode {
                     None
                 }
             }
-        } else {
-            None
-        };
-
-    let responder_svc: Option<Arc<responder::ResponderService>> =
-        if cli.responder && !cli.no_responder {
-            let schedule = match responder::parse_schedule_spec(&cli.responder_schedule) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("[ohf-modemd] Invalid --responder-schedule: {e}");
-                    Vec::new()
-                }
-            };
-            let data_dir = ProjectDirs::from("org", "open-hf-2800", "open-hf-2800")
-                .map(|d| d.data_local_dir().to_path_buf())
-                .unwrap_or_else(|| PathBuf::from("./ohf_data"));
-            let nodes_token = std::env::var("OHF_NODES_TOKEN")
-                .or_else(|_| std::env::var("OHF_DIRECTORY_TOKEN"))
-                .unwrap_or_default();
-            let resp_cfg = responder::ResponderConfig {
-                enabled: true,
-                callsign: engine.local_callsign(),
-                grid: cli.grid.trim().to_owned(),
-                station_note: cli.responder_note.trim().to_owned(),
-                software_version: build_version(),
-                data_dir,
-                max_session_sec_wide: cli.responder_max_wide_sec.clamp(60, 7200),
-                max_session_sec_narrow: cli.responder_max_narrow_sec.clamp(60, 7200),
-                idle_disconnect_sec: cli.responder_idle_sec.clamp(15, 600),
-                local_wx_file: (!cli.responder_wx_file.trim().is_empty())
-                    .then(|| PathBuf::from(cli.responder_wx_file.trim())),
-                nodes_directory_url: cli.responder_nodes_url.trim().to_owned(),
-                nodes_directory_token: nodes_token.trim().to_owned(),
-                schedule,
-                simulated_udp_block: cli.backend.trim().eq_ignore_ascii_case("udp"),
-                ..responder::ResponderConfig::default()
-            };
-            let eng_qsy = Arc::clone(&engine);
-            let schedule_qsy_fn: responder::ScheduleQsyFn = Arc::new(move |target: &str| {
-                let st = eng_qsy.get_status();
-                let prof = resolve_profile_arg(&st.profile_id, None)
-                    .unwrap_or_else(|_| ohf_proto::builtin_profile("us-fcc").unwrap());
-                if let Some((dial_hz, mode)) = prof.resolve_calling_preset(target) {
-                    let narrow = mode == ohf_proto::CallingMode::Narrow;
-                    eng_qsy.set_narrow_only(narrow);
-                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(dial_hz);
-                    if ok {
-                        Ok(format!(
-                            "{target} ({:.4} MHz, {})",
-                            actual_hz.unwrap_or(dial_hz) / 1e6,
-                            responder::calling_mode_label(mode)
-                        ))
-                    } else {
-                        Err(detail)
-                    }
-                } else {
-                    let hz = ohf_rig::parse_freq_input_hz(target)?;
-                    let (ok, detail, actual_hz) = eng_qsy.set_dial_freq_hz(hz);
-                    if ok {
-                        Ok(format!("{:.4} MHz", actual_hz.unwrap_or(hz) / 1e6))
-                    } else {
-                        Err(detail)
-                    }
-                }
-            });
-            let svc = responder::ResponderService::start(
-                Arc::clone(&engine),
-                resp_cfg,
-                Some(schedule_qsy_fn),
-            );
-            api.set_responder(Arc::clone(&svc));
-            Some(svc)
         } else {
             None
         };
@@ -2434,9 +2496,12 @@ fn main() -> ExitCode {
         gw.signal_stop();
     }
     if let Some(ref r) = responder_svc {
-        r.stop();
+        r.signal_stop();
     }
     engine.stop();
+    if let Some(ref r) = responder_svc {
+        r.stop_with_timeout(Duration::from_secs(2));
+    }
     if let Some(ref gw) = ack_gateway_svc {
         gw.stop_with_timeout(Duration::from_secs(2));
     }

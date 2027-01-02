@@ -12,12 +12,12 @@
 //!   plugins configured in `<data_dir>/responder_plugins.toml` (with hard timeout, byte caps,
 //!   canonical file-dir checks, and zero shell interpolation).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -42,8 +42,12 @@ const MAX_BOARD_POST_CHARS: usize = 200;
 const MAX_BOARD_ENTRIES_ON_DISK: usize = 200;
 const BOARD_POST_COOLDOWN_SEC: u64 = 60;
 const SPACE_WEATHER_CACHE_TTL_SEC: u64 = 300;
+const SPACE_WEATHER_NEG_CACHE_TTL_SEC: u64 = 60;
 const NODE_HEARTBEAT_INTERVAL_SEC: u64 = 600;
 const NODE_STATE_HEARTBEAT_MIN_GAP_SEC: u64 = 30;
+const SCHEDULE_RETRY_BACKOFF_SEC: u64 = 60;
+const PENDING_DISCONNECT_DRAIN_CAP_SEC: u64 = 20;
+const CHAT_DEBOUNCE_MS: u64 = 1200;
 const MAX_PLUGIN_STDOUT_BYTES: usize = 64 * 1024;
 const MAX_CHAT_LINE_BYTES: usize = 1024;
 
@@ -182,12 +186,16 @@ pub struct ResponderContext {
 pub trait ResponderCommand: Send + Sync {
     fn name(&self) -> &str;
     fn description(&self) -> &str;
+    fn allow_narrow(&self) -> bool {
+        true
+    }
     fn execute(&self, args: &str, ctx: &ResponderContext) -> ResponderReply;
 }
 
 /// Parse a schedule string like `"14:00=20m ACDS, 01:00=80m ACDS"`.
 pub fn parse_schedule_spec(raw: &str) -> Result<Vec<ScheduleSlot>, String> {
     let mut out = Vec::new();
+    let mut seen_mins = HashSet::new();
     for item in raw.split(',') {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -216,8 +224,12 @@ pub fn parse_schedule_spec(raw: &str) -> Result<Vec<ScheduleSlot>, String> {
         if tgt.is_empty() {
             return Err(format!("missing target preset in '{trimmed}'"));
         }
+        let mins = hh * 60 + mm;
+        if !seen_mins.insert(mins) {
+            return Err(format!("duplicate UTC schedule timestamp '{:02}:{:02}'", hh, mm));
+        }
         out.push(ScheduleSlot {
-            start_minute_utc: hh * 60 + mm,
+            start_minute_utc: mins,
             target: tgt.to_owned(),
         });
     }
@@ -243,8 +255,8 @@ pub fn max_speedtest_bytes_for_gear(gear_label: &str, narrow_only: bool) -> usiz
     let g = gear_label.trim().to_ascii_uppercase();
     let by_gear = match g.as_str() {
         "G0" | "N0" => 1024,
-        "N1" | "N2" | "G1" => 4 * 1024,
-        "N3" | "N4" | "N5" | "G1H" => 10 * 1024,
+        "N1" | "N1H" | "N2" | "G1" => 4 * 1024,
+        "N2H" | "N3" | "N4" | "N5" | "G1H" => 10 * 1024,
         "G2" => 16 * 1024,
         "G3" => 25 * 1024,
         "G4" | "G5" | "G6" | "G7" => 50 * 1024,
@@ -269,7 +281,9 @@ fn est_wall_bps_for_gear(gear_label: &str) -> u32 {
         "G0" => 35,
         "N0" => 70,
         "N1" => 160,
+        "N1H" => 260,
         "N2" => 300,
+        "N2H" => 500,
         "N3" => 550,
         "N4" => 850,
         "N5" => 1200,
@@ -291,18 +305,20 @@ fn gear_rank(gear_label: &str) -> u8 {
         "G0" => 0,
         "N0" => 1,
         "N1" => 2,
-        "N2" => 3,
-        "G1" => 4,
-        "N3" => 5,
-        "G1H" => 6,
-        "N4" => 7,
-        "N5" => 8,
-        "G2" => 9,
-        "G3" => 10,
-        "G4" => 11,
-        "G5" => 12,
-        "G6" => 13,
-        "G7" => 14,
+        "N1H" => 3,
+        "N2" => 4,
+        "G1" => 5,
+        "N2H" => 6,
+        "N3" => 7,
+        "G1H" => 8,
+        "N4" => 9,
+        "N5" => 10,
+        "G2" => 11,
+        "G3" => 12,
+        "G4" => 13,
+        "G5" => 14,
+        "G6" => 15,
+        "G7" => 16,
         _ => 0,
     }
 }
@@ -446,13 +462,95 @@ fn is_safe_basename(name: &str) -> bool {
         && name.chars().all(|c| !c.is_control())
 }
 
-fn is_loopback_url(url: &str) -> bool {
-    let lower = url.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("https://localhost")
+/// Strict URL host extraction rejecting userinfo (`@`), whitespace, and control chars.
+fn extract_url_host(url: &str) -> Option<(bool, String)> {
+    let u = url.trim();
+    if u.is_empty() || u.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let (is_https, rest) = if let Some(r) = u.strip_prefix("https://") {
+        (true, r)
+    } else {
+        (false, u.strip_prefix("http://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host = if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let after = &authority[end + 1..];
+        if !after.is_empty() && !after.starts_with(':') {
+            return None;
+        }
+        authority[..=end].to_ascii_lowercase()
+    } else {
+        let h = authority.split(':').next()?;
+        if h.is_empty() {
+            return None;
+        }
+        h.to_ascii_lowercase()
+    };
+    Some((is_https, host))
+}
+
+pub fn is_loopback_url(url: &str) -> bool {
+    let Some((_, host)) = extract_url_host(url) else {
+        return false;
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// Only allow `https://...` (no userinfo) or exact loopback `http://localhost|127.0.0.1|[::1]`.
+pub fn is_valid_https_or_loopback_url(url: &str) -> bool {
+    let Some((is_https, host)) = extract_url_host(url) else {
+        return false;
+    };
+    if is_https {
+        true
+    } else {
+        matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+    }
+}
+
+/// Read at most `max_bytes` from a file (refusing if file contains more than `max_bytes`).
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let f = File::open(path).map_err(|e| format!("{e}"))?;
+    let mut buf = Vec::new();
+    f.take(max_bytes as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{e}"))?;
+    if buf.len() > max_bytes {
+        return Err(format!("exceeds {max_bytes} B limit"));
+    }
+    Ok(buf)
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes on a valid character boundary.
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn kill_child_process(pid: u32) {
+    #[cfg(unix)]
+    unsafe {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // Kill the child's entire process group so leaked grandchildren cannot keep pipes open.
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+            let _ = libc::kill(pid as i32, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -469,6 +567,7 @@ struct BoardEntry {
 
 struct BoardStore {
     path: PathBuf,
+    io_mu: Mutex<()>,
     last_post_by_call: Mutex<HashMap<String, Instant>>,
 }
 
@@ -476,11 +575,12 @@ impl BoardStore {
     fn new(data_dir: &Path) -> Self {
         Self {
             path: data_dir.join("responder_board.jsonl"),
+            io_mu: Mutex::new(()),
             last_post_by_call: Mutex::new(HashMap::new()),
         }
     }
 
-    fn read_recent(&self, limit: usize) -> Vec<BoardEntry> {
+    fn read_recent_unlocked(&self, limit: usize) -> Vec<BoardEntry> {
         let Ok(raw) = fs::read_to_string(&self.path) else {
             return Vec::new();
         };
@@ -494,6 +594,11 @@ impl BoardStore {
         entries
     }
 
+    fn read_recent(&self, limit: usize) -> Vec<BoardEntry> {
+        let _guard = self.io_mu.lock().unwrap();
+        self.read_recent_unlocked(limit)
+    }
+
     fn append(&self, call: &str, band: &str, raw_text: &str) -> Result<BoardEntry, String> {
         let clean = sanitize_single_line(raw_text, MAX_BOARD_POST_CHARS);
         if clean.is_empty() {
@@ -502,16 +607,16 @@ impl BoardStore {
         let key = call.trim().to_ascii_uppercase();
         {
             let mut map = self.last_post_by_call.lock().unwrap();
+            map.retain(|_, ts| ts.elapsed().as_secs() < BOARD_POST_COOLDOWN_SEC);
             if let Some(prev) = map.get(&key) {
                 let elapsed = prev.elapsed().as_secs();
                 if elapsed < BOARD_POST_COOLDOWN_SEC {
                     return Err(format!(
                         "Rate limit: wait {}s before posting again.",
-                        BOARD_POST_COOLDOWN_SEC - elapsed
+                        BOARD_POST_COOLDOWN_SEC.saturating_sub(elapsed)
                     ));
                 }
             }
-            map.insert(key, Instant::now());
         }
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -522,24 +627,35 @@ impl BoardStore {
             band: band.to_owned(),
             text: clean,
         };
-        // Append and cap file size to MAX_BOARD_ENTRIES_ON_DISK.
-        let mut existing = self.read_recent(MAX_BOARD_ENTRIES_ON_DISK.saturating_sub(1));
-        existing.push(entry.clone());
-        let mut buf = String::new();
-        for e in &existing {
-            if let Ok(line) = serde_json::to_string(e) {
-                buf.push_str(&line);
-                buf.push('\n');
+        // Atomic write via sibling .tmp + sync_all + rename under io_mu so power loss never truncates board.
+        {
+            let _guard = self.io_mu.lock().unwrap();
+            let mut existing = self.read_recent_unlocked(MAX_BOARD_ENTRIES_ON_DISK.saturating_sub(1));
+            existing.push(entry.clone());
+            let mut buf = String::new();
+            for e in &existing {
+                if let Ok(line) = serde_json::to_string(e) {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
             }
+            let tmp_path = self.path.with_extension("jsonl.tmp");
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)
+                .map_err(|e| format!("board write error: {e}"))?;
+            f.write_all(buf.as_bytes())
+                .map_err(|e| format!("board write error: {e}"))?;
+            let _ = f.sync_all();
+            drop(f);
+            fs::rename(&tmp_path, &self.path).map_err(|e| format!("board rename error: {e}"))?;
         }
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&self.path)
-            .map_err(|e| format!("board write error: {e}"))?;
-        f.write_all(buf.as_bytes())
-            .map_err(|e| format!("board write error: {e}"))?;
+        self.last_post_by_call
+            .lock()
+            .unwrap()
+            .insert(key, Instant::now());
         Ok(entry)
     }
 }
@@ -548,14 +664,17 @@ struct WeatherCache {
     url: String,
     local_wx_file: Option<PathBuf>,
     simulated_udp_block: bool,
-    cached: Mutex<Option<(Instant, String)>>,
+    stop: Arc<AtomicBool>,
+    active_child_pid: Arc<AtomicI32>,
+    cached: Mutex<Option<(Instant, bool, String)>>,
 }
 
 impl WeatherCache {
     fn fetch_summary(&self) -> String {
         let mut parts = Vec::new();
         if let Some(ref p) = self.local_wx_file {
-            if let Ok(raw) = fs::read_to_string(p) {
+            if let Ok(bytes) = read_file_bounded(p, 4096) {
+                let raw = String::from_utf8_lossy(&bytes);
                 let line = sanitize_single_line(&raw, 180);
                 if !line.is_empty() {
                     parts.push(format!("Local WX: {line}"));
@@ -565,8 +684,13 @@ impl WeatherCache {
 
         let swx_line = {
             let guard = self.cached.lock().unwrap();
-            if let Some((ts, ref cached_str)) = *guard {
-                if ts.elapsed().as_secs() < SPACE_WEATHER_CACHE_TTL_SEC {
+            if let Some((ts, is_ok, ref cached_str)) = *guard {
+                let ttl = if is_ok {
+                    SPACE_WEATHER_CACHE_TTL_SEC
+                } else {
+                    SPACE_WEATHER_NEG_CACHE_TTL_SEC
+                };
+                if ts.elapsed().as_secs() < ttl {
                     Some(cached_str.clone())
                 } else {
                     None
@@ -578,13 +702,17 @@ impl WeatherCache {
 
         let swx = match swx_line {
             Some(s) => s,
-            None => {
-                let fetched = self.fetch_space_weather_live();
-                if let Some(ref ok_str) = fetched {
-                    *self.cached.lock().unwrap() = Some((Instant::now(), ok_str.clone()));
+            None => match self.fetch_space_weather_live() {
+                Some(ok_str) => {
+                    *self.cached.lock().unwrap() = Some((Instant::now(), true, ok_str.clone()));
+                    ok_str
                 }
-                fetched.unwrap_or_else(|| "Space WX: unavailable".into())
-            }
+                None => {
+                    let fallback = "Space WX: unavailable".to_owned();
+                    *self.cached.lock().unwrap() = Some((Instant::now(), false, fallback.clone()));
+                    fallback
+                }
+            },
         };
         parts.push(swx);
         parts.join(" | ")
@@ -592,18 +720,82 @@ impl WeatherCache {
 
     fn fetch_space_weather_live(&self) -> Option<String> {
         let url = self.url.trim();
-        if url.is_empty() || (self.simulated_udp_block && !is_loopback_url(url)) {
+        if url.is_empty()
+            || !is_valid_https_or_loopback_url(url)
+            || (self.simulated_udp_block && !is_loopback_url(url))
+            || self.stop.load(Ordering::Relaxed)
+        {
             return None;
         }
-        let out = Command::new("curl")
-            .args(["-sS", "--max-time", "5", "--fail", url])
-            .stdin(Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let mut cmd = Command::new(curl_bin);
+        cmd.args([
+            "-sS",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "65536",
+            "--proto",
+            "=http,https",
+            "--fail",
+            "--",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().ok()?;
+        let pid = child.id();
+        self.active_child_pid.store(pid as i32, Ordering::SeqCst);
+        let stdout_pipe = child.stdout.take();
+        let reader = stdout_pipe.map(|pipe| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(65536).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let ok = loop {
+            if self.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                kill_child_process(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(_) => {
+                    kill_child_process(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        self.active_child_pid.store(0, Ordering::SeqCst);
+        if !ok {
             return None;
         }
-        let doc: JsonValue = serde_json::from_slice(&out.stdout).ok()?;
+        let out_bytes = reader.and_then(|h| h.join().ok())?;
+        let doc: JsonValue = serde_json::from_slice(&out_bytes).ok()?;
         let lat = doc.get("latest").unwrap_or(&doc);
         let mut fields = Vec::new();
         if let Some(sfi) = lat.get("sfi").and_then(JsonValue::as_f64) {
@@ -622,7 +814,10 @@ impl WeatherCache {
             fields.push(format!("Wind {spd:.0}km/s"));
         }
         if let Some(xc) = lat.get("xray_class").and_then(JsonValue::as_str) {
-            fields.push(format!("Xray {xc}"));
+            let clean_xc = sanitize_single_line(xc, 16);
+            if !clean_xc.is_empty() {
+                fields.push(format!("Xray {clean_xc}"));
+            }
         }
         if fields.is_empty() {
             None
@@ -635,6 +830,8 @@ impl WeatherCache {
 struct ExternalPluginCommand {
     spec: ExternalPluginSpec,
     data_dir: PathBuf,
+    stop: Arc<AtomicBool>,
+    active_child_pid: Arc<AtomicI32>,
 }
 
 impl ResponderCommand for ExternalPluginCommand {
@@ -648,6 +845,10 @@ impl ResponderCommand for ExternalPluginCommand {
         } else {
             &self.spec.description
         }
+    }
+
+    fn allow_narrow(&self) -> bool {
+        self.spec.allow_narrow
     }
 
     fn execute(&self, args: &str, ctx: &ResponderContext) -> ResponderReply {
@@ -678,12 +879,28 @@ impl ResponderCommand for ExternalPluginCommand {
             "max_file_bytes": self.spec.max_file_bytes.min(ctx.max_file_bytes),
         });
 
-        let mut child = match Command::new(&self.spec.exec)
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new(&self.spec.exec);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
+            .stderr(Stdio::null());
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 return ResponderReply {
@@ -692,6 +909,22 @@ impl ResponderCommand for ExternalPluginCommand {
                 };
             }
         };
+        let pid = child.id();
+        self.active_child_pid.store(pid as i32, Ordering::SeqCst);
+
+        // Drain stdout concurrently so plugins emitting >4-64 KiB never deadlock on OS pipe buffers.
+        let (tx_out, rx_out) = std::sync::mpsc::channel::<Vec<u8>>();
+        if let Some(stdout) = child.stdout.take() {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout
+                    .take(MAX_PLUGIN_STDOUT_BYTES as u64)
+                    .read_to_end(&mut buf);
+                let _ = tx_out.send(buf);
+            });
+        } else {
+            let _ = tx_out.send(Vec::new());
+        }
 
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(req.to_string().as_bytes());
@@ -700,10 +933,21 @@ impl ResponderCommand for ExternalPluginCommand {
         let timeout = Duration::from_secs(self.spec.timeout_sec.clamp(1, 60));
         let deadline = Instant::now() + timeout;
         let exited = loop {
+            if self.stop.load(Ordering::Relaxed) {
+                kill_child_process(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
             match child.try_wait() {
-                Ok(Some(st)) => break Some(st),
+                Ok(Some(st)) => {
+                    // Also clean up any stray grandchild in the plugin's process group.
+                    kill_child_process(pid);
+                    break Some(st);
+                }
                 Ok(None) => {
                     if Instant::now() >= deadline {
+                        kill_child_process(pid);
                         let _ = child.kill();
                         let _ = child.wait();
                         break None;
@@ -711,12 +955,14 @@ impl ResponderCommand for ExternalPluginCommand {
                     thread::sleep(Duration::from_millis(25));
                 }
                 Err(_) => {
+                    kill_child_process(pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
             }
         };
+        self.active_child_pid.store(0, Ordering::SeqCst);
 
         let Some(status) = exited else {
             return ResponderReply {
@@ -739,12 +985,10 @@ impl ResponderCommand for ExternalPluginCommand {
             };
         }
 
-        let mut stdout_buf = Vec::new();
-        if let Some(stdout) = child.stdout.take() {
-            let _ = stdout
-                .take(MAX_PLUGIN_STDOUT_BYTES as u64)
-                .read_to_end(&mut stdout_buf);
-        }
+        // Never block unboundedly on stdout if a detached FD somehow survived.
+        let stdout_buf = rx_out
+            .recv_timeout(Duration::from_millis(500))
+            .unwrap_or_default();
 
         let parsed: JsonValue = match serde_json::from_slice(&stdout_buf) {
             Ok(v) => v,
@@ -769,8 +1013,10 @@ impl ResponderCommand for ExternalPluginCommand {
                     if used_bytes + clean.len() > cap {
                         let rem = cap.saturating_sub(used_bytes);
                         if rem > 4 {
-                            let trunc: String = clean.chars().take(rem).collect();
-                            chat_lines.push(trunc);
+                            let trunc = truncate_utf8_bytes(&clean, rem).to_owned();
+                            if !trunc.is_empty() {
+                                chat_lines.push(trunc);
+                            }
                         }
                         break;
                     }
@@ -784,19 +1030,24 @@ impl ResponderCommand for ExternalPluginCommand {
         let max_f = self.spec.max_file_bytes.min(ctx.max_file_bytes);
         if max_f > 0 {
             if let Some(fp_str) = parsed.get("file_path").and_then(JsonValue::as_str) {
-                let allowed_root = self
-                    .spec
-                    .allowed_file_dir
-                    .as_deref()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| self.data_dir.join("responder_files"));
+                let allowed_root = match self.spec.allowed_file_dir.as_deref() {
+                    Some(raw) if !raw.trim().is_empty() => {
+                        let p = PathBuf::from(raw.trim());
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            self.data_dir.join(p)
+                        }
+                    }
+                    _ => self.data_dir.join("responder_files"),
+                };
                 if let (Ok(root_canon), Ok(fp_canon)) =
                     (fs::canonicalize(&allowed_root), fs::canonicalize(fp_str))
                 {
                     if fp_canon.starts_with(&root_canon) {
                         if let Ok(meta) = fs::metadata(&fp_canon) {
-                            if meta.is_file() && (meta.len() as usize) <= max_f {
-                                if let Ok(bytes) = fs::read(&fp_canon) {
+                            if meta.is_file() && meta.len() <= max_f as u64 {
+                                if let Ok(bytes) = read_file_bounded(&fp_canon, max_f) {
                                     let fname = parsed
                                         .get("file_name")
                                         .and_then(JsonValue::as_str)
@@ -806,6 +1057,7 @@ impl ResponderCommand for ExternalPluginCommand {
                                             fp_canon
                                                 .file_name()
                                                 .and_then(|n| n.to_str())
+                                                .filter(|n| is_safe_basename(n))
                                                 .map(str::to_owned)
                                         })
                                         .unwrap_or_else(|| "plugin_output.bin".into());
@@ -842,12 +1094,27 @@ pub struct CommandRouter {
 }
 
 impl CommandRouter {
+    #[cfg(test)]
     pub fn new(cfg: &ResponderConfig) -> Self {
+        Self::new_with_stop(
+            cfg,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicI32::new(0)),
+        )
+    }
+
+    pub fn new_with_stop(
+        cfg: &ResponderConfig,
+        stop: Arc<AtomicBool>,
+        active_child_pid: Arc<AtomicI32>,
+    ) -> Self {
         let board = Arc::new(BoardStore::new(&cfg.data_dir));
         let weather = Arc::new(WeatherCache {
             url: cfg.space_weather_url.clone(),
             local_wx_file: cfg.local_wx_file.clone(),
             simulated_udp_block: cfg.simulated_udp_block,
+            stop: Arc::clone(&stop),
+            active_child_pid: Arc::clone(&active_child_pid),
             cached: Mutex::new(None),
         });
         let files_dir = cfg.data_dir.join("responder_files");
@@ -871,6 +1138,8 @@ impl CommandRouter {
                                 Arc::new(ExternalPluginCommand {
                                     spec,
                                     data_dir: cfg.data_dir.clone(),
+                                    stop: Arc::clone(&stop),
+                                    active_child_pid: Arc::clone(&active_child_pid),
                                 });
                             plugins.insert(cmd_obj.name().to_owned(), cmd_obj);
                         }
@@ -893,8 +1162,8 @@ impl CommandRouter {
         }
     }
 
-    /// List all advertised command names in deterministic order (used in greeting & directory heartbeats).
-    pub fn advertised_commands(&self) -> Vec<String> {
+    /// List advertised command names in deterministic order (filtering out wide-only plugins in narrow mode).
+    pub fn advertised_commands(&self, narrow_only: bool) -> Vec<String> {
         let mut cmds: Vec<String> = vec![
             "HELP".into(),
             "WX".into(),
@@ -906,8 +1175,8 @@ impl CommandRouter {
             "GET".into(),
             "BYE".into(),
         ];
-        for k in self.plugins.keys() {
-            if !cmds.contains(k) {
+        for (k, p) in &self.plugins {
+            if (!narrow_only || p.allow_narrow()) && !cmds.contains(k) {
                 cmds.push(k.clone());
             }
         }
@@ -952,7 +1221,7 @@ impl CommandRouter {
             _ => ResponderReply {
                 chat_lines: vec![format!(
                     "Unknown cmd '{cmd}'. Send HELP for commands ({}).",
-                    self.advertised_commands().join(", ")
+                    self.advertised_commands(ctx.narrow_only).join(", ")
                 )],
                 ..Default::default()
             },
@@ -981,12 +1250,13 @@ impl CommandRouter {
                 max_test_k.max(1)
             ),
         ];
-        if !self.plugins.is_empty() {
-            let pdesc: Vec<String> = self
-                .plugins
-                .iter()
-                .map(|(k, p)| format!("{k} ({})", p.description()))
-                .collect();
+        let pdesc: Vec<String> = self
+            .plugins
+            .iter()
+            .filter(|(_, p)| !ctx.narrow_only || p.allow_narrow())
+            .map(|(k, p)| format!("{k} ({})", p.description()))
+            .collect();
+        if !pdesc.is_empty() {
             lines.push(format!("Plugins: {}", pdesc.join(", ")));
         }
         ResponderReply {
@@ -1028,20 +1298,34 @@ impl CommandRouter {
         let gear_cap = max_speedtest_bytes_for_gear(&ctx.tx_gear, ctx.narrow_only)
             .min(ctx.max_file_bytes)
             .max(1024);
+        let trimmed = args.trim();
         let mut notes = Vec::new();
-        let chosen = match parse_size_arg(args) {
-            Some(req) if req > gear_cap => {
-                notes.push(format!(
-                    "Link at {} ({}): clamped TEST {} B -> {} KiB to keep airtime ~60-90s.",
-                    ctx.tx_gear,
-                    if ctx.narrow_only { "OHF500" } else { "OHF2800" },
-                    req,
-                    gear_cap / 1024
-                ));
-                gear_cap
+        let chosen = if trimmed.is_empty() {
+            gear_cap
+        } else {
+            match parse_size_arg(trimmed) {
+                Some(req) if req > gear_cap => {
+                    notes.push(format!(
+                        "Link at {} ({}): clamped TEST {} B -> {} KiB to keep airtime ~60-90s.",
+                        ctx.tx_gear,
+                        if ctx.narrow_only { "OHF500" } else { "OHF2800" },
+                        req,
+                        gear_cap / 1024
+                    ));
+                    gear_cap
+                }
+                Some(req) => req.clamp(512, gear_cap),
+                None => {
+                    return ResponderReply {
+                        chat_lines: vec![format!(
+                            "Usage: TEST [size], e.g. TEST 4K or TEST 16K (max {} KiB on {}).",
+                            gear_cap / 1024,
+                            ctx.tx_gear
+                        )],
+                        ..Default::default()
+                    };
+                }
             }
-            Some(req) => req.clamp(512, gear_cap),
-            None => gear_cap,
         };
         let seed = ((ctx.session_id as u64) << 32) ^ (chosen as u64) ^ 0x4F48_4632_3830_3000;
         let bytes = generate_incompressible_bytes(chosen, seed);
@@ -1117,7 +1401,7 @@ impl CommandRouter {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            if !is_safe_basename(&name) || (meta.len() as usize) > ctx.max_file_bytes {
+            if !is_safe_basename(&name) || meta.len() > ctx.max_file_bytes as u64 {
                 continue;
             }
             items.push((name, meta.len()));
@@ -1152,29 +1436,44 @@ impl CommandRouter {
             };
         }
         let path = self.files_dir.join(name);
-        let Ok(meta) = fs::metadata(&path) else {
+        // Reject symlinks explicitly and verify canonical containment inside responder_files/.
+        let Ok(sym_meta) = fs::symlink_metadata(&path) else {
             return ResponderReply {
                 chat_lines: vec![format!("File '{name}' not found (use LIST).")],
                 ..Default::default()
             };
         };
-        if !meta.is_file() {
+        if !sym_meta.file_type().is_file() {
             return ResponderReply {
                 chat_lines: vec![format!("'{name}' is not a regular file.")],
                 ..Default::default()
             };
         }
-        if (meta.len() as usize) > ctx.max_file_bytes {
+        let (Ok(root_canon), Ok(path_canon)) =
+            (fs::canonicalize(&self.files_dir), fs::canonicalize(&path))
+        else {
+            return ResponderReply {
+                chat_lines: vec![format!("File '{name}' not found (use LIST).")],
+                ..Default::default()
+            };
+        };
+        if !path_canon.starts_with(&root_canon) {
+            return ResponderReply {
+                chat_lines: vec![format!("Access denied for '{name}'.")],
+                ..Default::default()
+            };
+        }
+        if sym_meta.len() > ctx.max_file_bytes as u64 {
             return ResponderReply {
                 chat_lines: vec![format!(
                     "'{name}' ({} B) exceeds current mode limit ({} B).",
-                    meta.len(),
+                    sym_meta.len(),
                     ctx.max_file_bytes
                 )],
                 ..Default::default()
             };
         }
-        match fs::read(&path) {
+        match read_file_bounded(&path_canon, ctx.max_file_bytes) {
             Ok(bytes) => ResponderReply {
                 chat_lines: vec![format!("Sending {name} ({} B) -> Inbox.", bytes.len())],
                 file: Some(ResponderFile {
@@ -1197,32 +1496,42 @@ impl CommandRouter {
 // ---------------------------------------------------------------------------
 
 struct ActiveSession {
+    gen_id: u64,
     peer: String,
     session_id: u32,
     started_at: Instant,
     last_activity: Instant,
     peak_gear: String,
     chat_rx_buf: String,
+    chat_rx_updated_at: Option<Instant>,
     pending_disconnect: bool,
+    disconnect_deadline: Option<Instant>,
+    disconnect_sent: bool,
+    cooldown_reject: bool,
     warned_time_cap: bool,
 }
 
 struct ResponderInner {
     cfg: ResponderConfig,
-    router: CommandRouter,
+    next_session_gen: u64,
     session: Option<ActiveSession>,
     last_disconnect_by_call: HashMap<String, Instant>,
-    qso_count: u64,
+    qso_timestamps: VecDeque<Instant>,
+    qso_count_total: u64,
     last_qso_utc: Option<String>,
     last_heartbeat_at: Option<Instant>,
+    last_reported_state: Option<&'static str>,
     last_schedule_target: Option<String>,
-    pending_cmds: VecDeque<String>,
+    last_schedule_err_at: Option<Instant>,
+    pending_cmds: VecDeque<(u64, String)>,
 }
 
 pub struct ResponderService {
     engine: Arc<OpenHFLinkEngine>,
+    router: Arc<CommandRouter>,
     inner: Arc<Mutex<ResponderInner>>,
     stop: Arc<AtomicBool>,
+    active_child_pid: Arc<AtomicI32>,
     wake: Arc<(Mutex<bool>, Condvar)>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
@@ -1233,8 +1542,14 @@ impl ResponderService {
         cfg: ResponderConfig,
         schedule_qsy_fn: Option<ScheduleQsyFn>,
     ) -> Arc<Self> {
-        let router = CommandRouter::new(&cfg);
-        let cmds = router.advertised_commands();
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_child_pid = Arc::new(AtomicI32::new(0));
+        let router = Arc::new(CommandRouter::new_with_stop(
+            &cfg,
+            Arc::clone(&stop),
+            Arc::clone(&active_child_pid),
+        ));
+        let cmds = router.advertised_commands(false);
         eprintln!(
             "[ohf-modemd] ACDS Responder ACTIVE for {} (caps: {}s wide / {}s narrow, idle {}s, cmds: {})",
             cfg.callsign,
@@ -1245,22 +1560,26 @@ impl ResponderService {
         );
         let inner = Arc::new(Mutex::new(ResponderInner {
             cfg,
-            router,
+            next_session_gen: 1,
             session: None,
             last_disconnect_by_call: HashMap::new(),
-            qso_count: 0,
+            qso_timestamps: VecDeque::new(),
+            qso_count_total: 0,
             last_qso_utc: None,
             last_heartbeat_at: None,
+            last_reported_state: None,
             last_schedule_target: None,
+            last_schedule_err_at: None,
             pending_cmds: VecDeque::new(),
         }));
-        let stop = Arc::new(AtomicBool::new(false));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
 
         let svc = Arc::new(Self {
             engine: Arc::clone(&engine),
+            router: Arc::clone(&router),
             inner: Arc::clone(&inner),
             stop: Arc::clone(&stop),
+            active_child_pid: Arc::clone(&active_child_pid),
             wake: Arc::clone(&wake),
             worker: Mutex::new(None),
         });
@@ -1279,7 +1598,7 @@ impl ResponderService {
 
             let prev_stream = cbs.on_stream_data.take();
             cbs.on_stream_data = Some(Arc::new(move |stream_id, offset, data, fin| {
-                svc_stream.handle_stream_data(stream_id, &data);
+                svc_stream.handle_stream_data(stream_id, &data, fin);
                 if let Some(ref prev) = prev_stream {
                     prev(stream_id, offset, data, fin);
                 }
@@ -1299,20 +1618,46 @@ impl ResponderService {
         svc
     }
 
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-        let (lk, cv) = &*self.wake;
-        *lk.lock().unwrap() = true;
-        cv.notify_all();
-        if let Some(h) = self.worker.lock().unwrap().take() {
+    /// Signal immediate stop and kill any active external child (`curl` / plugin) without blocking.
+    /// Call before `engine.stop()` so PTT unkeying is never delayed.
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let pid = self.active_child_pid.swap(0, Ordering::SeqCst);
+        if pid > 0 {
+            kill_child_process(pid as u32);
+        }
+        self.notify_bg();
+    }
+
+    /// Join the responder background thread up to `timeout` (detaching on timeout so shutdown never hangs).
+    pub fn stop_with_timeout(&self, timeout: Duration) {
+        self.signal_stop();
+        let Some(h) = self.worker.lock().unwrap().take() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        while !h.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        if h.is_finished() {
             let _ = h.join();
         }
+    }
+
+    #[cfg(test)]
+    pub fn stop(&self) {
+        self.stop_with_timeout(Duration::from_secs(3));
     }
 
     pub fn status_json(&self) -> JsonValue {
         let g = self.inner.lock().unwrap();
         let active_peer = g.session.as_ref().map(|s| s.peer.clone());
         let elapsed = g.session.as_ref().map(|s| s.started_at.elapsed().as_secs());
+        let qso_24h = g
+            .qso_timestamps
+            .iter()
+            .filter(|t| t.elapsed().as_secs() < 86_400)
+            .count();
         json!({
             "enabled": g.cfg.enabled,
             "active_peer": active_peer,
@@ -1320,9 +1665,10 @@ impl ResponderService {
             "max_session_sec_wide": g.cfg.max_session_sec_wide,
             "max_session_sec_narrow": g.cfg.max_session_sec_narrow,
             "idle_disconnect_sec": g.cfg.idle_disconnect_sec,
-            "qso_count": g.qso_count,
+            "qso_count": g.qso_count_total,
+            "qso_count_24h": qso_24h,
             "last_qso_utc": g.last_qso_utc,
-            "commands": g.router.advertised_commands(),
+            "commands": self.router.advertised_commands(false),
             "nodes_directory_url": g.cfg.nodes_directory_url,
             "schedule": g.cfg.schedule,
         })
@@ -1330,30 +1676,50 @@ impl ResponderService {
 
     fn handle_state_change(&self, state: &str, peer: Option<&str>) {
         if state.eq_ignore_ascii_case("CONNECTED") {
+            // Only activate responder session host for INBOUND connects (never outbound QSOs).
+            if self.engine.connect_originator() != "remote" {
+                return;
+            }
             let peer_call = peer
                 .map(|p| p.trim().to_ascii_uppercase())
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| "PEER".into());
             let st = self.engine.get_status();
             let now = Instant::now();
-            let greeting = {
+            let cooldown_plan = {
                 let mut g = self.inner.lock().unwrap();
+                g.pending_cmds.clear();
+                let cd_sec = g.cfg.per_call_cooldown_sec;
+                g.last_disconnect_by_call
+                    .retain(|_, ts| ts.elapsed().as_secs() < cd_sec);
                 if let Some(prev_end) = g.last_disconnect_by_call.get(&peer_call) {
-                    if prev_end.elapsed().as_secs() < g.cfg.per_call_cooldown_sec {
-                        let rem = g.cfg.per_call_cooldown_sec - prev_end.elapsed().as_secs();
+                    let elapsed = prev_end.elapsed().as_secs();
+                    if elapsed < cd_sec {
+                        let rem = cd_sec.saturating_sub(elapsed).max(1);
+                        let gen_id = g.next_session_gen;
+                        g.next_session_gen += 1;
                         g.session = Some(ActiveSession {
+                            gen_id,
                             peer: peer_call.clone(),
                             session_id: u32::from(st.session_id),
                             started_at: now,
                             last_activity: now,
                             peak_gear: st.tx_gear.clone(),
                             chat_rx_buf: String::new(),
-                            pending_disconnect: true,
+                            chat_rx_updated_at: None,
+                            // Keep false until cooldown_msg is queued so bg thread can't race ahead.
+                            pending_disconnect: false,
+                            disconnect_deadline: None,
+                            disconnect_sent: false,
+                            cooldown_reject: true,
                             warned_time_cap: false,
                         });
-                        Some(format!(
-                            "DE {} ACDS: Cooldown active for {} ({rem}s remaining). Please reconnect shortly.",
-                            g.cfg.callsign, peer_call
+                        Some((
+                            gen_id,
+                            format!(
+                                "DE {} ACDS: Cooldown active for {} ({rem}s remaining). Please reconnect shortly.",
+                                g.cfg.callsign, peer_call
+                            ),
                         ))
                     } else {
                         None
@@ -1363,25 +1729,50 @@ impl ResponderService {
                 }
             };
 
-            if let Some(cooldown_msg) = greeting {
+            if let Some((gen_id, cooldown_msg)) = cooldown_plan {
                 self.send_chat_line(&cooldown_msg);
+                {
+                    let mut g = self.inner.lock().unwrap();
+                    if let Some(sess) = g.session.as_mut() {
+                        if sess.gen_id == gen_id {
+                            sess.pending_disconnect = true;
+                            sess.disconnect_deadline =
+                                Some(Instant::now() + Duration::from_secs(PENDING_DISCONNECT_DRAIN_CAP_SEC));
+                        }
+                    }
+                }
                 self.notify_bg();
                 return;
             }
 
             let welcome = {
                 let mut g = self.inner.lock().unwrap();
+                let gen_id = g.next_session_gen;
+                g.next_session_gen += 1;
                 g.session = Some(ActiveSession {
+                    gen_id,
                     peer: peer_call.clone(),
                     session_id: u32::from(st.session_id),
                     started_at: now,
                     last_activity: now,
                     peak_gear: st.tx_gear.clone(),
                     chat_rx_buf: String::new(),
+                    chat_rx_updated_at: None,
                     pending_disconnect: false,
+                    disconnect_deadline: None,
+                    disconnect_sent: false,
+                    cooldown_reject: false,
                     warned_time_cap: false,
                 });
-                g.qso_count += 1;
+                g.qso_count_total += 1;
+                g.qso_timestamps.push_back(now);
+                while let Some(front) = g.qso_timestamps.front() {
+                    if front.elapsed().as_secs() >= 86_400 {
+                        g.qso_timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
                 g.last_qso_utc = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
                 let mode = if st.narrow_only { "OHF500" } else { "OHF2800" };
                 let grid_tag = if g.cfg.grid.is_empty() {
@@ -1395,35 +1786,46 @@ impl ResponderService {
                     grid_tag,
                     mode,
                     peer_call,
-                    g.router.advertised_commands().join(", ")
+                    self.router.advertised_commands(st.narrow_only).join(", ")
                 )
             };
             self.send_chat_line(&welcome);
             self.notify_bg();
         } else if state.eq_ignore_ascii_case("IDLE") {
             let mut g = self.inner.lock().unwrap();
+            g.pending_cmds.clear();
             if let Some(sess) = g.session.take() {
-                g.last_disconnect_by_call.insert(sess.peer, Instant::now());
+                // Do not reset cooldown timer if this session was itself a cooldown rejection.
+                if !sess.cooldown_reject {
+                    g.last_disconnect_by_call.insert(sess.peer, Instant::now());
+                }
             }
             drop(g);
             self.notify_bg();
         }
     }
 
-    fn handle_stream_data(&self, stream_id: u8, data: &[u8]) {
-        if stream_id != CHAT_STREAM_ID || data.is_empty() {
+    fn handle_stream_data(&self, stream_id: u8, data: &[u8], fin: bool) {
+        if data.is_empty() && !fin {
             return;
         }
-        let text = String::from_utf8_lossy(data);
-        let lines: Vec<String> = {
+        let mut wake_needed = false;
+        {
             let mut g = self.inner.lock().unwrap();
             let Some(sess) = g.session.as_mut() else {
                 return;
             };
+            // Any inbound stream activity (including File uploads) keeps the session active.
             sess.last_activity = Instant::now();
-            // Cap receive buffer to avoid unbounded growth from non-newline streams.
+            // Reject/ignore commands once disconnect is pending (cooldown, BYE, idle, time-cap).
+            if stream_id != CHAT_STREAM_ID || sess.pending_disconnect || sess.cooldown_reject {
+                return;
+            }
+            let gen_id = sess.gen_id;
+            let text = String::from_utf8_lossy(data);
             if sess.chat_rx_buf.len() + text.len() <= 4096 {
                 sess.chat_rx_buf.push_str(&text);
+                sess.chat_rx_updated_at = Some(Instant::now());
             }
             let mut ready = Vec::new();
             while let Some(pos) = sess.chat_rx_buf.find('\n') {
@@ -1433,31 +1835,30 @@ impl ResponderService {
                     ready.push(line);
                 }
             }
-            // Many GUI clients send a single chat message without trailing '\n'.
-            if ready.is_empty() {
+            if sess.chat_rx_buf.trim().is_empty() {
+                sess.chat_rx_buf.clear();
+                sess.chat_rx_updated_at = None;
+            } else if fin {
                 let rem = sess.chat_rx_buf.trim().to_owned();
                 sess.chat_rx_buf.clear();
+                sess.chat_rx_updated_at = None;
                 if !rem.is_empty() {
                     ready.push(rem);
                 }
             }
-            ready
-        };
-
-        if !lines.is_empty() {
-            {
-                let mut g = self.inner.lock().unwrap();
-                for line in lines {
-                    if g.pending_cmds.len() < 16 {
-                        g.pending_cmds.push_back(line);
-                    }
+            for line in ready {
+                if g.pending_cmds.len() < 16 {
+                    g.pending_cmds.push_back((gen_id, line));
+                    wake_needed = true;
                 }
             }
+        }
+        if wake_needed {
             self.notify_bg();
         }
     }
 
-    fn dispatch_command_line(&self, line: &str) {
+    fn dispatch_command_line(&self, cmd_gen: u64, line: &str) {
         let st = self.engine.get_status();
         let ctx_opt = {
             let mut g = self.inner.lock().unwrap();
@@ -1475,31 +1876,35 @@ impl ResponderService {
             let station_grid = g.cfg.grid.clone();
             let station_note = g.cfg.station_note.clone();
             if let Some(sess) = g.session.as_mut() {
-                if gear_rank(&st.tx_gear) > gear_rank(&sess.peak_gear) {
-                    sess.peak_gear = st.tx_gear.clone();
+                if sess.gen_id != cmd_gen || sess.pending_disconnect || sess.cooldown_reject {
+                    None
+                } else {
+                    if gear_rank(&st.tx_gear) > gear_rank(&sess.peak_gear) {
+                        sess.peak_gear = st.tx_gear.clone();
+                    }
+                    let elapsed = sess.started_at.elapsed().as_secs();
+                    let band = st
+                        .dial_freq_hz
+                        .and_then(|f| band_from_freq_hz(f).map(str::to_owned))
+                        .unwrap_or_else(|| "HF".into());
+                    Some(ResponderContext {
+                        station_call,
+                        station_grid,
+                        station_note,
+                        peer: sess.peer.clone(),
+                        session_id: sess.session_id,
+                        dial_hz: st.dial_freq_hz,
+                        band,
+                        narrow_only: st.narrow_only,
+                        tx_gear: st.tx_gear.clone(),
+                        peak_gear: sess.peak_gear.clone(),
+                        rx_snr_db: st.rx_snr_db.map(f64::from),
+                        rx_evm_db: st.rx_evm_db.map(f64::from),
+                        elapsed_sec: elapsed,
+                        remaining_sec: max_sec.saturating_sub(elapsed),
+                        max_file_bytes,
+                    })
                 }
-                let elapsed = sess.started_at.elapsed().as_secs();
-                let band = st
-                    .dial_freq_hz
-                    .and_then(|f| band_from_freq_hz(f).map(str::to_owned))
-                    .unwrap_or_else(|| "HF".into());
-                Some(ResponderContext {
-                    station_call,
-                    station_grid,
-                    station_note,
-                    peer: sess.peer.clone(),
-                    session_id: sess.session_id,
-                    dial_hz: st.dial_freq_hz,
-                    band,
-                    narrow_only: st.narrow_only,
-                    tx_gear: st.tx_gear.clone(),
-                    peak_gear: sess.peak_gear.clone(),
-                    rx_snr_db: st.rx_snr_db.map(f64::from),
-                    rx_evm_db: st.rx_evm_db.map(f64::from),
-                    elapsed_sec: elapsed,
-                    remaining_sec: max_sec.saturating_sub(elapsed),
-                    max_file_bytes,
-                })
             } else {
                 None
             }
@@ -1508,53 +1913,56 @@ impl ResponderService {
             return;
         };
 
-        // Execute outside the inner mutex (plugins or WX fetch may take a few seconds).
-        let svc_inner = Arc::clone(&self.inner);
-        let reply = {
-            // Router holds only immutable/internally-locked fields, but borrow via temporary lock
-            // for fast built-ins; for external plugins, clone Arc<dyn ResponderCommand> before unlock.
-            let plugin_opt = {
-                let g = svc_inner.lock().unwrap();
-                let cmd_name = line
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                g.router.plugins.get(&cmd_name).cloned()
-            };
-            if let Some(plugin) = plugin_opt {
-                let args = line
-                    .split_once(char::is_whitespace)
-                    .map(|x| x.1)
-                    .unwrap_or("")
-                    .trim();
-                plugin.execute(args, &ctx)
-            } else {
-                let g = svc_inner.lock().unwrap();
-                g.router.dispatch(line, &ctx)
+        // Execute completely outside `self.inner` mutex (`self.router` has internal per-store locks).
+        let reply = self.router.dispatch(line, &ctx);
+
+        // Re-verify session generation before emitting anything so slow commands never cross QSOs.
+        {
+            let g = self.inner.lock().unwrap();
+            let still_same = g
+                .session
+                .as_ref()
+                .is_some_and(|s| s.gen_id == cmd_gen && !s.pending_disconnect);
+            if !still_same || self.stop.load(Ordering::Relaxed) {
+                return;
             }
-        };
+        }
 
         for msg in &reply.chat_lines {
             self.send_chat_line(msg);
         }
         if let Some(f) = reply.file {
-            let (framed, _sha) = pack_file_bytes_payload(&f.name, &f.bytes);
-            if let Err(e) = self.engine.send_stream_data(
-                FILE_STREAM_ID,
-                &framed,
-                true,
-                Some(false),
-                Some(f.compressible),
-            ) {
-                self.send_chat_line(&format!("Could not queue file '{}': {e}", f.name));
+            // Prevent a peer from pipelining multiple large files/speedtests simultaneously.
+            let cur_st = self.engine.get_status();
+            if cur_st.tx_queue_bytes > 512 {
+                self.send_chat_line(&format!(
+                    "Transfer already in progress ({} B queued); wait before requesting '{}'.",
+                    cur_st.tx_queue_bytes, f.name
+                ));
+            } else {
+                let (framed, _sha) = pack_file_bytes_payload(&f.name, &f.bytes);
+                if let Err(e) = self.engine.send_stream_data(
+                    FILE_STREAM_ID,
+                    &framed,
+                    true,
+                    Some(false),
+                    Some(f.compressible),
+                ) {
+                    self.send_chat_line(&format!("Could not queue file '{}': {e}", f.name));
+                }
             }
         }
         if reply.disconnect_after {
             let mut g = self.inner.lock().unwrap();
             if let Some(sess) = g.session.as_mut() {
-                sess.pending_disconnect = true;
+                if sess.gen_id == cmd_gen {
+                    sess.pending_disconnect = true;
+                    sess.disconnect_deadline = Some(
+                        Instant::now() + Duration::from_secs(PENDING_DISCONNECT_DRAIN_CAP_SEC),
+                    );
+                }
             }
+            g.pending_cmds.retain(|(gid, _)| *gid != cmd_gen);
             drop(g);
             self.notify_bg();
         }
@@ -1581,14 +1989,99 @@ impl ResponderService {
         cv.notify_all();
     }
 
+    fn send_heartbeat_curl(&self, endpoint: &str, token: &str, body_json: &str) -> bool {
+        if !is_valid_https_or_loopback_url(endpoint) || self.stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+        let mut cmd = Command::new(curl_bin);
+        cmd.args([
+            "-sS",
+            "--max-time",
+            "8",
+            "--proto",
+            "=http,https",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/json",
+            "--data-binary",
+            body_json,
+        ]);
+        // Pass X-OHF-Token via `-K -` stdin so secret never leaks in argv/`ps` and strip CR/LF.
+        let clean_tok: String = token
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control() && *c != '"')
+            .collect();
+        let use_stdin_cfg = !clean_tok.is_empty();
+        if use_stdin_cfg {
+            cmd.args(["-K", "-"]);
+        }
+        cmd.args(["--", endpoint]);
+        cmd.stdin(if use_stdin_cfg {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = libc::setpgid(0, 0);
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let Ok(mut child) = cmd.spawn() else {
+            return false;
+        };
+        let pid = child.id();
+        self.active_child_pid.store(pid as i32, Ordering::SeqCst);
+        if use_stdin_cfg {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = writeln!(stdin, "header = \"X-OHF-Token: {clean_tok}\"");
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(9);
+        let ok = loop {
+            if self.stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+                kill_child_process(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) => thread::sleep(Duration::from_millis(25)),
+                Err(_) => {
+                    kill_child_process(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+            }
+        };
+        self.active_child_pid.store(0, Ordering::SeqCst);
+        ok
+    }
+
     fn run_background(&self, schedule_qsy_fn: Option<ScheduleQsyFn>) {
-        let mut last_state_seen = String::new();
         while !self.stop.load(Ordering::Relaxed) {
             {
                 let (lk, cv) = &*self.wake;
                 let mut flag = lk.lock().unwrap();
                 if !*flag {
-                    let (guard, _) = cv.wait_timeout(flag, Duration::from_secs(1)).unwrap();
+                    let (guard, _) = cv.wait_timeout(flag, Duration::from_millis(500)).unwrap();
                     flag = guard;
                 }
                 *flag = false;
@@ -1597,22 +2090,48 @@ impl ResponderService {
                 break;
             }
 
-            // 0. Drain any queued peer chat commands off the engine's RX callback thread
-            //    so slow WX HTTP fetches or external plugins never stall RX decoding.
+            // 0a. Flush non-newline chat commands after a brief reassembly debounce (allows multi-frame G0/N0 lines).
+            {
+                let mut g = self.inner.lock().unwrap();
+                let debounced = g.session.as_mut().and_then(|sess| {
+                    if sess.pending_disconnect || sess.cooldown_reject {
+                        sess.chat_rx_buf.clear();
+                        sess.chat_rx_updated_at = None;
+                        return None;
+                    }
+                    let ts = sess.chat_rx_updated_at?;
+                    if ts.elapsed() >= Duration::from_millis(CHAT_DEBOUNCE_MS) {
+                        let rem = sess.chat_rx_buf.trim().to_owned();
+                        sess.chat_rx_buf.clear();
+                        sess.chat_rx_updated_at = None;
+                        if !rem.is_empty() {
+                            return Some((sess.gen_id, rem));
+                        }
+                    }
+                    None
+                });
+                if let Some(item) = debounced {
+                    if g.pending_cmds.len() < 16 {
+                        g.pending_cmds.push_back(item);
+                    }
+                }
+            }
+
+            // 0b. Drain any queued peer chat commands off the engine's RX callback thread.
             loop {
                 if self.stop.load(Ordering::Relaxed) {
                     break;
                 }
                 let next_cmd = self.inner.lock().unwrap().pending_cmds.pop_front();
                 match next_cmd {
-                    Some(line) => self.dispatch_command_line(&line),
+                    Some((gen_id, line)) => self.dispatch_command_line(gen_id, &line),
                     None => break,
                 }
             }
 
             let st = self.engine.get_status();
 
-            // 1. Session watchdog (max duration, idle disconnect, pending_disconnect drain).
+            // 1. Session watchdog (max duration, idle disconnect, bounded pending_disconnect drain).
             let mut warn_msg: Option<String> = None;
             let mut do_disconnect = false;
             {
@@ -1628,28 +2147,41 @@ impl ResponderService {
                     if gear_rank(&st.tx_gear) > gear_rank(&sess.peak_gear) {
                         sess.peak_gear = st.tx_gear.clone();
                     }
-                    // Keep session alive while actively transmitting a file/speedtest.
-                    if st.tx_queue_bytes > 0 || st.in_flight_seq.is_some() {
+                    // Keep session alive while actively transmitting a file/speedtest (until max_sec).
+                    if !sess.pending_disconnect && (st.tx_queue_bytes > 0 || st.in_flight_seq.is_some())
+                    {
                         sess.last_activity = Instant::now();
                     }
                     let elapsed = sess.started_at.elapsed().as_secs();
                     let idle = sess.last_activity.elapsed().as_secs();
-                    if sess.pending_disconnect && st.tx_queue_bytes == 0 && st.in_flight_seq.is_none()
-                    {
-                        do_disconnect = true;
+                    if sess.pending_disconnect {
+                        let drained = st.tx_queue_bytes == 0 && st.in_flight_seq.is_none();
+                        let deadline_hit = sess
+                            .disconnect_deadline
+                            .is_some_and(|dl| Instant::now() >= dl);
+                        if !sess.disconnect_sent && (drained || deadline_hit) {
+                            sess.disconnect_sent = true;
+                            do_disconnect = true;
+                        }
                     } else if elapsed >= max_sec {
                         warn_msg = Some(format!(
                             "Session time limit ({max_sec}s) reached. 73 DE {station_call}!"
                         ));
                         sess.pending_disconnect = true;
+                        sess.disconnect_deadline = Some(
+                            Instant::now() + Duration::from_secs(PENDING_DISCONNECT_DRAIN_CAP_SEC),
+                        );
                     } else if !sess.warned_time_cap && max_sec > 90 && elapsed + 60 >= max_sec {
                         sess.warned_time_cap = true;
                         warn_msg = Some("Notice: 60s remaining in this ACDS session.".into());
-                    } else if idle >= idle_sec && !sess.pending_disconnect {
+                    } else if idle >= idle_sec {
                         warn_msg = Some(format!(
                             "Idle timeout ({idle_sec}s). 73 DE {station_call}!"
                         ));
                         sess.pending_disconnect = true;
+                        sess.disconnect_deadline = Some(
+                            Instant::now() + Duration::from_secs(PENDING_DISCONNECT_DRAIN_CAP_SEC),
+                        );
                     }
                 }
             }
@@ -1660,30 +2192,41 @@ impl ResponderService {
                 self.engine.disconnect();
             }
 
-            // 2. Idle-only UTC band schedule QSY.
+            // 2. Idle-only UTC band schedule QSY (with 60s retry backoff on CAT failure).
             if let Some(ref qsy_fn) = schedule_qsy_fn {
                 if st.state.eq_ignore_ascii_case("IDLE") && st.tx_queue_bytes == 0 {
                     let now_min = (Utc::now().hour() * 60 + Utc::now().minute()) as u16;
                     let target_opt = {
                         let g = self.inner.lock().unwrap();
-                        active_schedule_slot(&g.cfg.schedule, now_min).and_then(|slot| {
-                            if g.last_schedule_target.as_deref() != Some(slot.target.as_str()) {
-                                Some(slot.target.clone())
-                            } else {
-                                None
-                            }
-                        })
+                        let backoff_ok = g
+                            .last_schedule_err_at
+                            .is_none_or(|t| t.elapsed().as_secs() >= SCHEDULE_RETRY_BACKOFF_SEC);
+                        if backoff_ok {
+                            active_schedule_slot(&g.cfg.schedule, now_min).and_then(|slot| {
+                                if g.last_schedule_target.as_deref() != Some(slot.target.as_str()) {
+                                    Some(slot.target.clone())
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        }
                     };
                     if let Some(target) = target_opt {
                         match qsy_fn(&target) {
                             Ok(desc) => {
                                 eprintln!("[ohf-modemd] Responder schedule QSY -> {desc}");
-                                self.inner.lock().unwrap().last_schedule_target = Some(target);
+                                let mut g = self.inner.lock().unwrap();
+                                g.last_schedule_target = Some(target);
+                                g.last_schedule_err_at = None;
                             }
                             Err(e) => {
                                 eprintln!(
-                                    "[ohf-modemd] Responder schedule QSY to '{target}' failed: {e}"
+                                    "[ohf-modemd] Responder schedule QSY to '{target}' failed (retrying in {SCHEDULE_RETRY_BACKOFF_SEC}s): {e}"
                                 );
+                                self.inner.lock().unwrap().last_schedule_err_at =
+                                    Some(Instant::now());
                             }
                         }
                     }
@@ -1691,12 +2234,25 @@ impl ResponderService {
             }
 
             // 3. Opt-in Live ACDS Nodes directory heartbeat (`ohf2800.org/api/v1/nodes/heartbeat`).
-            let state_changed = st.state != last_state_seen;
+            let cur_state_label: &'static str = if st.state.eq_ignore_ascii_case("IDLE") {
+                "idle"
+            } else {
+                "in_qso"
+            };
             let hb_payload = {
-                let g = self.inner.lock().unwrap();
+                let mut g = self.inner.lock().unwrap();
+                while let Some(front) = g.qso_timestamps.front() {
+                    if front.elapsed().as_secs() >= 86_400 {
+                        g.qso_timestamps.pop_front();
+                    } else {
+                        break;
+                    }
+                }
                 let url = g.cfg.nodes_directory_url.trim();
                 let allowed = !url.is_empty()
+                    && is_valid_https_or_loopback_url(url)
                     && (!g.cfg.simulated_udp_block || is_loopback_url(url));
+                let state_changed = g.last_reported_state != Some(cur_state_label);
                 let due = match g.last_heartbeat_at {
                     None => true,
                     Some(prev) => {
@@ -1734,12 +2290,12 @@ impl ResponderService {
                             "band": band,
                             "dial_hz": dial,
                             "mode": if st.narrow_only { "narrow" } else { "wide" },
-                            "state": if st.state.eq_ignore_ascii_case("IDLE") { "idle" } else { "in_qso" },
-                            "commands": g.router.advertised_commands(),
+                            "state": cur_state_label,
+                            "commands": self.router.advertised_commands(st.narrow_only),
                             "schedule_note": sched_note,
                             "station_note": g.cfg.station_note,
                             "software": format!("ohf-modemd {}", g.cfg.software_version),
-                            "qso_count_24h": g.qso_count,
+                            "qso_count_24h": g.qso_timestamps.len(),
                             "last_qso_utc": g.last_qso_utc,
                         }),
                     ))
@@ -1747,42 +2303,32 @@ impl ResponderService {
                     None
                 }
             };
-            last_state_seen = st.state.clone();
 
             if let Some((endpoint, token, body)) = hb_payload {
-                self.inner.lock().unwrap().last_heartbeat_at = Some(Instant::now());
-                let mut cmd = Command::new("curl");
-                cmd.args([
-                    "-sS",
-                    "--max-time",
-                    "8",
-                    "-X",
-                    "POST",
-                    "-H",
-                    "Content-Type: application/json",
-                ]);
-                if !token.trim().is_empty() {
-                    cmd.args(["-H", &format!("X-OHF-Token: {}", token.trim())]);
+                let body_str = body.to_string();
+                let sent_ok = self.send_heartbeat_curl(&endpoint, &token, &body_str);
+                let mut g = self.inner.lock().unwrap();
+                g.last_heartbeat_at = Some(Instant::now());
+                if sent_ok {
+                    g.last_reported_state = Some(cur_state_label);
                 }
-                cmd.args(["--data-binary", &body.to_string(), &endpoint]);
-                let _ = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
             }
         }
     }
 }
 
-/// Map an HF dial frequency (Hz) to an amateur band label.
+/// Map an HF/6m/4m dial frequency (Hz) to an amateur band label (aligned with ohfd.org & UK profiles).
 pub fn band_from_freq_hz(freq_hz: f64) -> Option<&'static str> {
     let mhz = freq_hz / 1e6;
     if (1.8..=2.0).contains(&mhz) {
         Some("160m")
     } else if (3.5..=4.0).contains(&mhz) {
         Some("80m")
-    } else if (5.3..=5.45).contains(&mhz) {
+    } else if (5.25..=5.45).contains(&mhz) {
         Some("60m")
     } else if (7.0..=7.3).contains(&mhz) {
         Some("40m")
-    } else if (10.1..=10.16).contains(&mhz) {
+    } else if (10.1..=10.155).contains(&mhz) {
         Some("30m")
     } else if (14.0..=14.35).contains(&mhz) {
         Some("20m")
@@ -1796,6 +2342,8 @@ pub fn band_from_freq_hz(freq_hz: f64) -> Option<&'static str> {
         Some("10m")
     } else if (50.0..=54.0).contains(&mhz) {
         Some("6m")
+    } else if (70.0..=70.5).contains(&mhz) {
+        Some("4m")
     } else {
         None
     }
@@ -1968,9 +2516,71 @@ mod tests {
             ..Default::default()
         };
         let router = CommandRouter::new(&cfg);
-        assert!(router.advertised_commands().contains(&"ASK".to_owned()));
+        assert!(router.advertised_commands(false).contains(&"ASK".to_owned()));
         let reply = router.dispatch("ASK 40m dipole length?", &sample_ctx("G2", false));
         assert_eq!(reply.chat_lines, vec!["AI reply: 40m dipole is 66.8 ft."]);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn responder_review_hardening_symlinks_urls_gears_and_schedules() {
+        // 1. Strict URL & loopback checks resist suffix/userinfo/scheme bypasses
+        assert!(is_loopback_url("http://127.0.0.1:8080/api"));
+        assert!(is_loopback_url("http://localhost/x"));
+        assert!(is_loopback_url("https://[::1]:8443/x"));
+        assert!(!is_loopback_url("http://127.0.0.1.evil.com/api"));
+        assert!(!is_loopback_url("http://localhost@evil.com/api"));
+        assert!(is_valid_https_or_loopback_url("https://ohf2800.org"));
+        assert!(!is_valid_https_or_loopback_url("https://evil.com@ohf2800.org"));
+        assert!(!is_valid_https_or_loopback_url("http://attacker.com"));
+        assert!(!is_valid_https_or_loopback_url("-o/tmp/pwn"));
+
+        // 2. Duplicate UTC schedule timestamps rejected
+        assert!(parse_schedule_spec("14:00=20m ACDS, 14:00=80m ACDS").is_err());
+
+        // 3. N1H and N2H ranks/caps present and ordered
+        assert!(gear_rank("N1H") > gear_rank("N1"));
+        assert!(gear_rank("N2H") > gear_rank("N1H"));
+        assert_eq!(max_speedtest_bytes_for_gear("N1H", true), 4096);
+        assert_eq!(max_speedtest_bytes_for_gear("N2H", true), 10 * 1024);
+
+        // 4. UTF-8 byte truncation never splits multibyte chars
+        let s = "héllo📻world";
+        let t = truncate_utf8_bytes(s, 7);
+        assert!(t.len() <= 7);
+
+        // 5. Invalid TEST arg returns usage instead of starting a speedtest
+        let tmp = std::env::temp_dir().join(format!("ohf_resp_hard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("responder_files")).unwrap();
+        fs::write(tmp.join("secret.txt"), b"TOP_SECRET_TOKEN").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(
+                tmp.join("secret.txt"),
+                tmp.join("responder_files").join("leak.txt"),
+            );
+        }
+        let cfg = ResponderConfig {
+            enabled: true,
+            callsign: "NT7S-10".into(),
+            data_dir: tmp.clone(),
+            simulated_udp_block: true,
+            ..Default::default()
+        };
+        let router = CommandRouter::new(&cfg);
+        let ctx = sample_ctx("G4", false);
+        let bad_test = router.dispatch("TEST bogus", &ctx);
+        assert!(bad_test.file.is_none());
+        assert!(bad_test.chat_lines[0].contains("Usage: TEST"));
+
+        // 6. Symlink inside responder_files/ must be rejected by GET
+        #[cfg(unix)]
+        {
+            let leak = router.dispatch("GET leak.txt", &ctx);
+            assert!(leak.file.is_none(), "GET must refuse symlinks out of responder_files/");
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

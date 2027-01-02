@@ -643,13 +643,17 @@ impl BandplanProfile {
         {
             if want_acds {
                 if let Some(m) = want_mode {
-                    if let Some(p) = band.calling.iter().find(|c| c.acds && c.mode == m) {
-                        return Some((p.dial_hz as f64, p.mode));
-                    }
+                    return band
+                        .calling
+                        .iter()
+                        .find(|c| c.acds && c.mode == m)
+                        .map(|p| (p.dial_hz as f64, p.mode));
                 }
-                if let Some(p) = band.calling.iter().find(|c| c.acds) {
-                    return Some((p.dial_hz as f64, p.mode));
-                }
+                return band
+                    .calling
+                    .iter()
+                    .find(|c| c.acds)
+                    .map(|p| (p.dial_hz as f64, p.mode));
             }
             if let Some(m) = want_mode {
                 if let Some(p) = band.calling.iter().find(|c| !c.acds && c.mode == m) {
@@ -1340,7 +1344,11 @@ mod tests {
             for (band, preset) in acds_presets {
                 let is_narrow = preset.mode == CallingMode::Narrow;
                 let carrier = preset.carrier_hz.unwrap_or(1500.0);
-                let half_bw = if is_narrow { 250.0 } else { 1375.0 };
+                let half_bw = if is_narrow {
+                    prof.rules.narrow_max_bw_hz as f64 / 2.0
+                } else {
+                    prof.rules.wide_max_bw_hz as f64 / 2.0
+                };
                 let rf_lo = (preset.dial_hz as f64 + carrier - half_bw).round() as u64;
                 let rf_hi = (preset.dial_hz as f64 + carrier + half_bw).round() as u64;
                 let seg = band
@@ -1363,7 +1371,12 @@ mod tests {
                         preset.label,
                         seg.unattended
                     );
-                    assert!(seg.max_bw_hz >= 500, "{id} Narrow ACDS preset '{}' max_bw < 500", preset.label);
+                    assert!(
+                        seg.max_bw_hz >= prof.rules.narrow_max_bw_hz,
+                        "{id} Narrow ACDS preset '{}' max_bw < {}",
+                        preset.label,
+                        prof.rules.narrow_max_bw_hz
+                    );
                 } else {
                     assert_eq!(
                         seg.unattended,
@@ -1371,16 +1384,36 @@ mod tests {
                         "{id} Wide ACDS preset '{}' must land in unattended=wide segment",
                         preset.label
                     );
-                    assert!(seg.max_bw_hz >= 2700, "{id} Wide ACDS preset '{}' max_bw < 2700", preset.label);
+                    assert!(
+                        seg.max_bw_hz >= prof.rules.wide_max_bw_hz,
+                        "{id} Wide ACDS preset '{}' max_bw < {}",
+                        preset.label,
+                        prof.rules.wide_max_bw_hz
+                    );
                 }
             }
         }
         let us = builtin_profile("us-fcc").unwrap();
         assert_eq!(us.resolve_calling_preset("80m acds"), Some((3_595_000.0, CallingMode::Wide)));
         assert_eq!(us.resolve_calling_preset("30m acds"), Some((10_142_000.0, CallingMode::Narrow)));
+        assert_eq!(us.resolve_calling_preset("40m acds"), None);
+        assert_eq!(us.resolve_calling_preset("60m acds"), None);
+        assert_eq!(us.resolve_calling_preset("80m n-acds"), None);
+
         let r1 = builtin_profile("iaru-r1").unwrap();
         assert_eq!(r1.resolve_calling_preset("80m acds"), Some((3_605_000.0, CallingMode::Wide)));
         assert_eq!(r1.resolve_calling_preset("80m n-acds"), Some((3_595_000.0, CallingMode::Narrow)));
-        assert_eq!(r1.resolve_calling_preset("30m acds"), Some((10_142_000.0, CallingMode::Narrow)));
+        assert_eq!(r1.resolve_calling_preset("30m acds"), None);
+
+        let r2 = builtin_profile("iaru-r2").unwrap();
+        assert_eq!(r2.resolve_calling_preset("80m n-acds"), Some((3_595_000.0, CallingMode::Narrow)));
+        assert_eq!(r2.resolve_calling_preset("80m w-acds"), Some((3_605_000.0, CallingMode::Wide)));
+
+        let r3 = builtin_profile("iaru-r3").unwrap();
+        assert_eq!(r3.resolve_calling_preset("30m acds"), None);
+        assert_eq!(r3.resolve_calling_preset("80m w-acds"), None);
+
+        let uk = builtin_profile("uk-rsgb").unwrap();
+        assert_eq!(uk.resolve_calling_preset("30m acds"), None);
     }
 }

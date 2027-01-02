@@ -69,8 +69,9 @@ pub use diagnostics::{
     ExportedBundle, ReportKind, DEFAULT_REPORT_EMAIL,
 };
 pub use nodes::{
-    evaluate_acds_compliance, fetch_live_nodes, parse_live_nodes_json, AcdsComplianceLevel,
-    AcdsComplianceStatus, LiveNodeEntry, LiveNodesSnapshot, DEFAULT_LIVE_NODES_URL,
+    evaluate_acds_compliance, fetch_live_nodes, parse_live_nodes_json,
+    validate_responder_schedule, AcdsComplianceLevel, AcdsComplianceStatus, LiveNodeEntry,
+    LiveNodesSnapshot, DEFAULT_LIVE_NODES_URL,
 };
 pub use ohfd_hop::{
     classify_solar_period, coordinated_utc_slot, coordinated_utc_slot_ms, format_hop_dwell_label,
